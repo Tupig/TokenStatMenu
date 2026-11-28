@@ -357,9 +357,10 @@ groups.append(
     )
 )
 for key, ref in dev_files.items():
-    if key.startswith("Sources/TokenStatDevWidgetShared/") or key.endswith(
-        "/DevProvider.swift"
-    ):
+    if key.startswith("Sources/TokenStatDevWidgetShared/") or key in {
+        "Sources/TokenStatDevWidgetExtension/DevProvider.swift",
+        "Sources/TokenStatDevWidgetExtension/DevWidget.swift",
+    }:
         logic_builds.append(
             obj("build:dev-logic-tests:" + key, f"isa = PBXBuildFile; fileRef = {ref};")
         )
@@ -397,6 +398,7 @@ for mode in ["Debug", "Release"]:
         BUNDLE_LOADER = "";
         ENABLE_TESTING_SEARCH_PATHS = YES;
         SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TOKENSTAT_DEV_WIDGET_LOGIC_TESTS";
         FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(PLATFORM_DIR)/Developer/Library/Frameworks",);
         LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@loader_path/../Frameworks", "@executable_path/../Frameworks", "$(PLATFORM_DIR)/Developer/Library/Frameworks",);
     }};""",

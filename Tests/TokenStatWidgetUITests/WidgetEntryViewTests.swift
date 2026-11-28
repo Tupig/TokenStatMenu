@@ -1,12 +1,88 @@
 import AppKit
 import SwiftUI
 import Vision
+import WidgetKit
 import XCTest
 import TokenStatWidgetShared
 @testable import TokenStatWidgetUI
 
 @MainActor
 final class WidgetEntryViewTests: XCTestCase {
+    func testTimelineProviderReadsOnceAndProjectsExpiryBoundaries() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = WidgetQuotaSnapshot(writtenAt: now, observedAt: now,
+            validUntil: now.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: .init(remainingPercent: 50, resetsAt: now.addingTimeInterval(60)),
+            sevenDay: .init(remainingPercent: 70, resetsAt: now.addingTimeInterval(600)),
+            monthly: nil, local: nil)
+        var reads = 0
+        let provider = WidgetProvider(now: { now }, available: { true }, read: { reads += 1; return snapshot })
+        let timeline = provider.timeline()
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(timeline.policy, .after(now.addingTimeInterval(300)))
+        let reset = now.addingTimeInterval(60)
+        let validUntil = now.addingTimeInterval(120)
+        let firstExpired = validUntil.addingTimeInterval(0.001)
+        XCTAssertEqual(timeline.entries.map(\.date), [now, reset, firstExpired, now.addingTimeInterval(600)])
+        guard timeline.entries.count == 4 else { return }
+        XCTAssertNil(timeline.entries[1].snapshot?.currentWindow(snapshot.fiveHour, field: .fiveHour, at: reset))
+        XCTAssertNotNil(timeline.entries[1].snapshot?.currentWindow(snapshot.sevenDay, field: .sevenDay, at: reset))
+        XCTAssertNotNil(timeline.entries[2].snapshot?.currentWindow(snapshot.sevenDay, field: .sevenDay, at: validUntil))
+        XCTAssertNil(timeline.entries[2].snapshot?.currentWindow(snapshot.sevenDay, field: .sevenDay, at: timeline.entries[2].date))
+    }
+
+    func testTimelineProviderPreservesUnavailableAndInvalidReadStates() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var reads = 0
+        let provider = WidgetProvider(now: { now }, available: { false }, read: {
+            reads += 1; throw WidgetSnapshotStore.StoreError.unavailable
+        })
+        let timeline = provider.timeline()
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(timeline.entries.count, 1)
+        XCTAssertEqual(timeline.entries[0].date, now)
+        XCTAssertNil(timeline.entries[0].snapshot)
+        XCTAssertFalse(timeline.entries[0].channelAvailable)
+    }
+
+    func testTimelineProviderDoesNotCacheSnapshotAcrossRefreshes() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var current: WidgetQuotaSnapshot? = WidgetQuotaSnapshot(
+            writtenAt: now, observedAt: now, validUntil: now.addingTimeInterval(120),
+            hubSource: .direct, hubState: .ready, fiveHour: nil, sevenDay: nil,
+            monthly: nil, local: nil)
+        var channel = true
+        let provider = WidgetProvider(now: { now }, available: { channel }, read: { current })
+        XCTAssertNotNil(provider.timeline().entries[0].snapshot)
+        current = nil; channel = false
+        let removed = provider.timeline().entries[0]
+        XCTAssertNil(removed.snapshot)
+        XCTAssertFalse(removed.channelAvailable)
+    }
+
+    func testTimelineProviderProjectsClockRollbackUntilFreshSnapshotArrives() {
+        let initialTime = Date(timeIntervalSince1970: 1_800_000_000)
+        var clock = initialTime
+        func snapshot(writtenAt: Date, percent: Double) -> WidgetQuotaSnapshot {
+            WidgetQuotaSnapshot(writtenAt: writtenAt, observedAt: writtenAt,
+                validUntil: writtenAt.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+                fiveHour: nil, sevenDay: .init(remainingPercent: percent, resetsAt: nil),
+                monthly: nil, local: nil)
+        }
+        var current = snapshot(writtenAt: clock, percent: 75)
+        let provider = WidgetProvider(now: { clock }, available: { true }, read: { current })
+        func presentedPercent(in timeline: WidgetEntry) -> Double? {
+            timeline.snapshot?.currentWindow(timeline.snapshot?.sevenDay, field: .sevenDay,
+                at: timeline.date)?.remainingPercent
+        }
+
+        XCTAssertEqual(presentedPercent(in: provider.timeline().entries[0]), 75)
+        clock = initialTime.addingTimeInterval(-3600)
+        XCTAssertNil(presentedPercent(in: provider.timeline().entries[0]))
+        current = snapshot(writtenAt: clock, percent: 42)
+        XCTAssertEqual(presentedPercent(in: provider.timeline().entries[0]), 42)
+    }
+
     func testActualWidgetRendersSchemaV2UnlimitedAndExceededStates() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let payload = #"""

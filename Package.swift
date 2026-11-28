@@ -20,8 +20,8 @@ let package = Package(
         // Kept dependency-free of WidgetKit so both processes can link it.
         .target(name: "TokenStatWidgetShared"),
         .target(name: "TokenStatWidgetUI", dependencies: ["TokenStatWidgetShared"],
-                path: "Sources/TokenStatWidgetExtension", exclude: ["TokenStatWidget.swift"],
-                sources: ["WidgetEntryView.swift"]),
+                path: "Sources/TokenStatWidgetExtension",
+                sources: ["WidgetEntryView.swift", "TokenStatWidget.swift"]),
         .executableTarget(name: "TokenStatMenu", dependencies: ["TokenStatCore", "TokenStatWidgetShared"]),
         .executableTarget(name: "TokenStatCoreChecks", dependencies: ["TokenStatCore"], path: "Tests/TokenStatCoreTests",
                           swiftSettings: [.define("TOKENSTAT_BP38_C01"), .define("TOKENSTAT_BP38_C02"), .define("TOKENSTAT_BP38_C03")]),

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SwiftUI
 import WidgetKit
 import XCTest
 
@@ -8,6 +9,28 @@ import XCTest
 final class DevWidgetProductTests: XCTestCase {
     private let group = "ABCDE12345.com.tupig.TokenStatMenu.DevWidgetTest"
     private let time: Int64 = 1_800_000_000_000
+
+    @MainActor
+    func testActualDevWidgetViewRendersDistinctActiveAndMissingStates() async throws {
+        let date = Date(timeIntervalSince1970: Double(time) / 1000)
+        let snapshot = try XCTUnwrap(DevWidgetSnapshot.decode(
+            XCTUnwrap(DevWidgetSnapshot.sample(1, atMs: time)), nowMs: time))
+        func render(_ snapshot: DevWidgetSnapshot?) throws -> CGImage {
+            let entry = DevEntry(date: date, snapshot: snapshot)
+            let renderer = ImageRenderer(content: DevWidgetView(entry: entry).frame(width: 164, height: 164))
+            return try XCTUnwrap(renderer.cgImage)
+        }
+        let active = try render(snapshot)
+        let missing = try render(nil)
+        XCTAssertEqual(active.width, 164)
+        XCTAssertEqual(active.height, 164)
+        XCTAssertEqual(missing.width, 164)
+        XCTAssertEqual(missing.height, 164)
+        let activePixels = try XCTUnwrap(active.dataProvider?.data) as Data
+        let missingPixels = try XCTUnwrap(missing.dataProvider?.data) as Data
+        XCTAssertNotEqual(activePixels, missingPixels,
+                          "active and missing entries must render distinct pixels")
+    }
 
     private func report(_ data: Data?) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(data)) as? [String: Any])

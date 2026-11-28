@@ -1,7 +1,7 @@
 import SwiftUI
 import WidgetKit
 
-private struct DevWidgetView: View {
+struct DevWidgetView: View {
     let entry: DevEntry
     @Environment(\.widgetFamily) private var family
 
@@ -61,7 +61,9 @@ private struct DevWidget: Widget {
     }
 }
 
+#if !TOKENSTAT_DEV_WIDGET_LOGIC_TESTS
 @main
+#endif
 struct DevWidgetBundle: WidgetBundle {
     var body: some Widget { DevWidget() }
 }

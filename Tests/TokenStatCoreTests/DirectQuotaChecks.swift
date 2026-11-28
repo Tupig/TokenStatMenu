@@ -1,5 +1,6 @@
 import Foundation
 import TokenStatCore
+@testable import TokenStatCore
 import SQLite3
 import Darwin
 import os
@@ -241,6 +242,59 @@ extension CoreChecks {
         do { _ = try TokenHubDirectQuotaEndpoint(baseURL: URL(string: "https://example.invalid")!,
                                                   organizationURL: URL(string: "https://sso.example.test")!); check(false, "untrusted endpoint host rejects") }
         catch let error as TokenHubDirectQuotaFailure { check(error == .endpointRejected, "untrusted endpoint reports typed failure") }
+
+        let retryNow = Date(timeIntervalSince1970: 1_800_000_000)
+        check(TokenHubDirectQuotaClient.retryAfterDelay("0", now: retryNow) == 0,
+              "Retry-After zero is honored")
+        check(TokenHubDirectQuotaClient.retryAfterDelay("300", now: retryNow) == 300,
+              "Retry-After accepts the bounded five-minute maximum")
+        check(TokenHubDirectQuotaClient.retryAfterDelay("301", now: retryNow) == nil,
+              "Retry-After rejects delays beyond the bounded maximum")
+        check(TokenHubDirectQuotaClient.retryAfterDelay(" 12 ", now: retryNow) == 12,
+              "Retry-After trims surrounding whitespace")
+        check(TokenHubDirectQuotaClient.retryAfterDelay("-1", now: retryNow) == nil,
+              "Retry-After rejects signed negative seconds")
+        check(TokenHubDirectQuotaClient.retryAfterDelay(String(repeating: "1", count: 65), now: retryNow) == nil,
+              "Retry-After rejects oversized header values")
+        let retryDate = "Fri, 15 Jan 2027 08:02:00 GMT"
+        check(TokenHubDirectQuotaClient.retryAfterDelay(retryDate, now: retryNow) == 120,
+              "Retry-After parses an exact HTTP-date")
+        check(TokenHubDirectQuotaClient.retryAfterDelay("Fri, 15 Jan 2027 08:05:01 GMT", now: retryNow) == nil,
+              "Retry-After rejects HTTP dates beyond the bounded window")
+
+        let fileSafetyHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokenstat-db-safety-" + UUID().uuidString, isDirectory: true)
+        let fileSafetyDir = fileSafetyHome.appendingPathComponent(".seasun-token-hub", isDirectory: true)
+        try FileManager.default.createDirectory(at: fileSafetyDir, withIntermediateDirectories: true)
+        let databasePath = fileSafetyDir.appendingPathComponent("tokenhub.db")
+        defer { try? FileManager.default.removeItem(at: fileSafetyHome) }
+        try FileManager.default.createDirectory(at: databasePath, withIntermediateDirectories: false)
+        do {
+            _ = try TokenHubConnectionDiscovery.readDefaultConnectionBaseURLs(home: fileSafetyHome)
+            check(false, "database directory is rejected before SQLite access")
+        } catch let error as TokenHubDirectQuotaFailure {
+            check(error == .connectionUnavailable, "database directory is rejected as unavailable")
+        }
+        try FileManager.default.removeItem(at: databasePath)
+        try writeDirectQuotaFixture(at: databasePath, now: retryNow, sessionToken: "fixture-session")
+        try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: databasePath.path)
+        do {
+            _ = try TokenHubConnectionDiscovery.readDefaultConnectionBaseURLs(home: fileSafetyHome)
+            check(false, "world-writable database is rejected before SQLite access")
+        } catch let error as TokenHubDirectQuotaFailure {
+            check(error == .databaseUnsafe, "world-writable database reports unsafe")
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databasePath.path)
+        let symlinkTarget = fileSafetyHome.appendingPathComponent("elsewhere.db")
+        try Data("synthetic".utf8).write(to: symlinkTarget)
+        try FileManager.default.removeItem(at: databasePath)
+        try FileManager.default.createSymbolicLink(at: databasePath, withDestinationURL: symlinkTarget)
+        do {
+            _ = try TokenHubConnectionDiscovery.readDefaultConnectionBaseURLs(home: fileSafetyHome)
+            check(false, "database symlink is rejected before SQLite access")
+        } catch let error as TokenHubDirectQuotaFailure {
+            check(error == .databaseUnsafe, "database symlink reports unsafe")
+        }
 
         // All connection/session values are synthetic; tests never inspect the
         // current user's Hub database or make a network request.

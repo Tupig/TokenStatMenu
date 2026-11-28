@@ -290,9 +290,10 @@ final class DashboardHistoryTests: XCTestCase {
         let numericMonthly = TokenHubMonthlyUsage(usedAmount: 4, sourceSymbol: "🪙",
             limitAmount: 20, resetAt: now.addingTimeInterval(7200))
         func snapshot(observedAt: Date, five: TokenHubWindowQuota?, seven: TokenHubWindowQuota?,
+                      monthly: TokenHubMonthlyUsage?,
                       states: [TokenHubQuotaField: TokenHubQuotaValueState]) -> TokenHubQuotaSnapshot {
             TokenHubQuotaSnapshot(identity: identity, fiveHour: five, sevenDay: seven,
-                monthly: numericMonthly, resetVoucherCount: 0, observedAt: observedAt, states: states)
+                monthly: monthly, resetVoucherCount: 0, observedAt: observedAt, states: states)
         }
         func card(_ projection: TokenHubQuotaPresentation, direct: Bool = true) -> TokenHubQuotaCard {
             TokenHubQuotaCard(presentation: projection, status: "synthetic status", enabled: true,
@@ -304,7 +305,7 @@ final class DashboardHistoryTests: XCTestCase {
         }
 
         let current = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
-            five: numericFive, seven: numericSeven, states: [:]), now: now,
+            five: numericFive, seven: numericSeven, monthly: numericMonthly, states: [:]), now: now,
             refreshSeconds: 60)
         let compatibility = card(current, direct: false)
         XCTAssertTrue(compatibility.presentation.snapshotFresh)
@@ -321,19 +322,20 @@ final class DashboardHistoryTests: XCTestCase {
             sourceSymbol: "🪙", usedPercent: 30, resetDisplay: "synthetic expired reset",
             resetAt: now.addingTimeInterval(-1))
         let expired = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
-            five: expiredFive, seven: numericSeven, states: [:]), now: now, refreshSeconds: 60)
+            five: expiredFive, seven: numericSeven, monthly: numericMonthly, states: [:]), now: now, refreshSeconds: 60)
         XCTAssertTrue(expired.fiveHour?.resetPassed == true)
         XCTAssertNil(card(expired).snapshot?.fiveHour, "reset-passed raw data is not current card data")
         let expiredImage = try renderCard(card(expired))
 
         let future = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now.addingTimeInterval(300),
-            five: numericFive, seven: numericSeven, states: [:]), now: now, refreshSeconds: 60)
+            five: numericFive, seven: numericSeven, monthly: numericMonthly, states: [:]), now: now, refreshSeconds: 60)
         XCTAssertTrue(future.futureObservation)
         XCTAssertNil(card(future).snapshot, "future observations cannot be exposed as current card data")
         let futureImage = try renderCard(card(future))
 
         let stateOnly = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now, five: nil,
-            seven: nil, states: [.fiveHour: .unlimited(resetAt: now.addingTimeInterval(3600)),
+            seven: nil, monthly: numericMonthly,
+            states: [.fiveHour: .unlimited(resetAt: now.addingTimeInterval(3600)),
                                   .sevenDay: .exceeded(resetAt: now.addingTimeInterval(7200))]),
             now: now, refreshSeconds: 60)
         let stateCard = card(stateOnly)
@@ -341,7 +343,48 @@ final class DashboardHistoryTests: XCTestCase {
             "fresh explicit states must remain visible even without numeric windows")
         let stateImage = try renderCard(stateCard)
 
-        for image in [compatibilityImage, expiredImage, futureImage, stateImage] {
+        let monthlyUnlimited = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
+            five: numericFive, seven: numericSeven, monthly: nil,
+            states: [.monthly: .unlimited(resetAt: now.addingTimeInterval(7200))]),
+            now: now, refreshSeconds: 60)
+        XCTAssertEqual(monthlyUnlimited.states[.monthly], .unlimited(resetAt: now.addingTimeInterval(7200)))
+        XCTAssertNil(monthlyUnlimited.monthlyCurrent, "unlimited monthly state does not invent numeric usage")
+        let monthlyUnlimitedImage = try renderCard(card(monthlyUnlimited))
+
+        let monthlyExceeded = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
+            five: numericFive, seven: numericSeven, monthly: numericMonthly,
+            states: [.monthly: .exceeded(resetAt: numericMonthly.resetAt)]), now: now, refreshSeconds: 60)
+        XCTAssertEqual(monthlyExceeded.states[.monthly], .exceeded(resetAt: numericMonthly.resetAt))
+        XCTAssertEqual(monthlyExceeded.monthlyCurrent?.resetAt, numericMonthly.resetAt,
+            "matching exceeded-state and numeric reset metadata preserve the current amount")
+        let monthlyExceededCard = card(monthlyExceeded)
+        XCTAssertEqual(monthlyExceededCard.snapshot?.monthly?.usedAmount, numericMonthly.usedAmount)
+        let monthlyExceededImage = try renderCard(monthlyExceededCard)
+
+        let stale = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now.addingTimeInterval(-121),
+            five: numericFive, seven: numericSeven, monthly: numericMonthly, states: [:]),
+            now: now, refreshSeconds: 60)
+        XCTAssertFalse(stale.snapshotFresh)
+        XCTAssertNil(stale.fiveHourCurrent)
+        let staleImage = try renderCard(card(stale))
+
+        let warningFive = TokenHubWindowQuota(kind: .fiveHour, usedAmount: 8, limitAmount: 10,
+            sourceSymbol: "🪙", usedPercent: 80, resetDisplay: "synthetic warning reset",
+            resetAt: now.addingTimeInterval(3600))
+        let criticalFive = TokenHubWindowQuota(kind: .fiveHour, usedAmount: 9.5, limitAmount: 10,
+            sourceSymbol: "🪙", usedPercent: 95, resetDisplay: "synthetic critical reset",
+            resetAt: now.addingTimeInterval(3600))
+        let warning = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
+            five: warningFive, seven: numericSeven, monthly: numericMonthly, states: [:]), now: now, refreshSeconds: 60)
+        let critical = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
+            five: criticalFive, seven: numericSeven, monthly: numericMonthly, states: [:]), now: now, refreshSeconds: 60)
+        XCTAssertEqual(warning.menuAlertLevel, .warning)
+        XCTAssertEqual(critical.menuAlertLevel, .critical)
+        let warningImage = try renderCard(card(warning))
+        let criticalImage = try renderCard(card(critical))
+
+        for image in [compatibilityImage, expiredImage, futureImage, stateImage, monthlyUnlimitedImage,
+                      monthlyExceededImage, staleImage, warningImage, criticalImage] {
             XCTAssertGreaterThan(image.png.count, 4000)
             XCTAssertGreaterThan(image.points.height, 90)
         }
@@ -354,6 +397,12 @@ final class DashboardHistoryTests: XCTestCase {
             "reset-expired history and a future-time rejection are distinct user-facing states")
         XCTAssertNotEqual(futureImage.png, stateImage.png,
             "explicit unlimited/exceeded states must remain distinguishable from time abnormalities")
+        XCTAssertNotEqual(monthlyUnlimitedImage.png, monthlyExceededImage.png,
+            "monthly unlimited and current exceeded amount remain distinct card states")
+        XCTAssertNotEqual(staleImage.png, compatibilityImage.png,
+            "stale quota rows retain labelled history instead of rendering as current values")
+        XCTAssertNotEqual(warningImage.png, criticalImage.png,
+            "80% warning and 95% critical thresholds keep distinct direct-card presentation")
     }
 
     func testC29AccountingLabelsRenderForLimitedAndCompleteSyntheticSnapshots() async throws {

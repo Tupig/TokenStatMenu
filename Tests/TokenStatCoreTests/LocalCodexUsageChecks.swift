@@ -125,6 +125,36 @@ extension CoreChecks {
             "cacheCoverage", "detailLimited", "quotaDate"]),
             "DM-A06 local Codex snapshot reflection exposes only the bounded metadata plus four DM-A fields")
 
+        // QUAL-02/C27: source conversation and canary metadata are not part of
+        // the published projection. Equivalent logs must yield equivalent
+        // bounded aggregates despite fictional source-only differences.
+        let projectionA = try fixtureDirectory("projection-a")
+        let projectionB = try fixtureDirectory("projection-b")
+        defer {
+            try? FileManager.default.removeItem(at: projectionA.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: projectionB.deletingLastPathComponent())
+        }
+        let projectionID = "43434343-4343-4343-8434-434343434343"
+        let usageEvent = try tokenEvent(at: now.addingTimeInterval(-45), input: 12, output: 8)
+        for (directory, canary) in [(projectionA, "C27-fictional-alpha"), (projectionB, "C27-fictional-beta")] {
+            let transcript = try JSONSerialization.data(withJSONObject: [
+                "type": "response_item", "timestamp": iso(now.addingTimeInterval(-60)),
+                "payload": ["type": "message", "role": "user", "content": [
+                    ["type": "input_text", "text": canary]
+                ]]
+            ])
+            try writeSession(in: directory, uuid: projectionID, events: [transcript, usageEvent],
+                             modified: now, metadataFields: ["conversation_title": canary])
+        }
+        let projectedA = try LocalCodexUsageReader.scan(directory: projectionA, now: now)
+        let projectedB = try LocalCodexUsageReader.scan(directory: projectionB, now: now)
+        check(projectedA.input == 12 && projectedA.output == 8 && projectedA.knownThreadCount == 1,
+              "C27 fixture is counted as a real thread, rather than ignored")
+        check(projectedA == projectedB, "C27 equivalent logs produce the same bounded snapshot")
+        check(!String(reflecting: projectedA).contains("C27-fictional")
+            && !String(reflecting: projectedB).contains("C27-fictional"),
+              "C27 projected snapshot omits raw conversation and metadata")
+
         let exactZeroRoot = try fixtureDirectory("metadata-backed-exact-zero")
         try writeSession(in: exactZeroRoot, uuid: "12121212-1212-4212-8212-121212121213",
             events: [tokenEvent(at: now, input: 0, output: 0)], modified: now)

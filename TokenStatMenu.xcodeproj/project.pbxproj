@@ -174,7 +174,8 @@ C0A12656FD325ADAA0F8B9F5 = { isa = PBXBuildFile; fileRef = B990E74D32CE8E4A7464F
 7EAB47055392CD72C1323F9D = { isa = PBXBuildFile; fileRef = BC3A3BD62264942DF2CB5EEF; };
 38B4BCC40F8846DD777A0C36 = { isa = PBXBuildFile; fileRef = C538942D2587A14F04CEC5F0; };
 BC3ADB6165B068038F929C44 = { isa = PBXBuildFile; fileRef = A1D39DE6069E4F1AF5802472; };
-E07BAFADE3C73A079044A89A = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (DDD217B1EFD2177745589D01, F36AF481A3D2710EB10F056D, C0A12656FD325ADAA0F8B9F5, 7EAB47055392CD72C1323F9D, 38B4BCC40F8846DD777A0C36, BC3ADB6165B068038F929C44,); runOnlyForDeploymentPostprocessing = 0; };
+4C8E51DE50D0F84898469C57 = { isa = PBXBuildFile; fileRef = 835038B09F79897FE10B6DFE; };
+E07BAFADE3C73A079044A89A = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (DDD217B1EFD2177745589D01, F36AF481A3D2710EB10F056D, C0A12656FD325ADAA0F8B9F5, 7EAB47055392CD72C1323F9D, 38B4BCC40F8846DD777A0C36, BC3ADB6165B068038F929C44, 4C8E51DE50D0F84898469C57,); runOnlyForDeploymentPostprocessing = 0; };
 9B469A78DC549CCC98349B60 = { isa = PBXFileReference; lastKnownFileType = wrapper.framework; path = Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework; sourceTree = DEVELOPER_DIR; };
 D8FEBDB2DD189DA43C8FD520 = { isa = PBXBuildFile; fileRef = 9B469A78DC549CCC98349B60; };
 1769D0244900D4B8F1BF6F49 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (D8FEBDB2DD189DA43C8FD520,); runOnlyForDeploymentPostprocessing = 0; };
@@ -194,6 +195,7 @@ D8FEBDB2DD189DA43C8FD520 = { isa = PBXBuildFile; fileRef = 9B469A78DC549CCC98349
         BUNDLE_LOADER = "";
         ENABLE_TESTING_SEARCH_PATHS = YES;
         SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TOKENSTAT_DEV_WIDGET_LOGIC_TESTS";
         FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(PLATFORM_DIR)/Developer/Library/Frameworks",);
         LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@loader_path/../Frameworks", "@executable_path/../Frameworks", "$(PLATFORM_DIR)/Developer/Library/Frameworks",);
     }; };
@@ -213,6 +215,7 @@ D8FEBDB2DD189DA43C8FD520 = { isa = PBXBuildFile; fileRef = 9B469A78DC549CCC98349
         BUNDLE_LOADER = "";
         ENABLE_TESTING_SEARCH_PATHS = YES;
         SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) TOKENSTAT_DEV_WIDGET_LOGIC_TESTS";
         FRAMEWORK_SEARCH_PATHS = ("$(inherited)", "$(PLATFORM_DIR)/Developer/Library/Frameworks",);
         LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@loader_path/../Frameworks", "@executable_path/../Frameworks", "$(PLATFORM_DIR)/Developer/Library/Frameworks",);
     }; };
