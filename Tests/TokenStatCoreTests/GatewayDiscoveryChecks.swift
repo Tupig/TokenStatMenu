@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import TokenStatCore
 
 extension CoreChecks {
@@ -40,6 +41,82 @@ extension CoreChecks {
         check(unauthorizedCode == 401, "status rejects missing local token")
         let malformed = request("not-json")
         check((400...499).contains(malformed.0), "malformed request receives bounded client error")
+
+        // End-to-end transport coverage against a synthetic loopback upstream.
+        let upstreamReady = DispatchSemaphore(value: 0)
+        let upstreamParameters = NWParameters.tcp
+        upstreamParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let upstream = try NWListener(using: upstreamParameters)
+        upstream.stateUpdateHandler = { state in if case .ready = state { upstreamReady.signal() } }
+        upstream.newConnectionHandler = { connection in
+            connection.start(queue: DispatchQueue.global(qos: .utility))
+            var decoder = HTTPDecoder()
+            func receiveRequest() {
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { data, _, complete, error in
+                    guard error == nil, let data else { connection.cancel(); return }
+                    do {
+                        if let request = try decoder.feed(data) {
+                            let payload = try JSONSerialization.jsonObject(with: request.body) as? [String: Any]
+                            let streaming = payload?["stream"] as? Bool == true
+                            let normal = #"{"choices":[{"message":{"content":"synthetic-ok"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#
+                            let event = #"{"choices":[{"delta":{"content":"synthetic-event"}}],"usage":{"prompt_tokens":11,"completion_tokens":5}}"#
+                            let body = Data((streaming ? "data: \(event)\n\ndata: [DONE]\n\n" : normal).utf8)
+                            let type = streaming ? "text/event-stream" : "application/json"
+                            var response = Data("HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nX-Synthetic-Irrelevant: should-not-forward\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                            response.append(body)
+                            connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                        } else if complete { connection.cancel() }
+                        else { receiveRequest() }
+                    } catch { connection.cancel() }
+                }
+            }
+            receiveRequest()
+        }
+        upstream.start(queue: DispatchQueue.global(qos: .utility))
+        check(upstreamReady.wait(timeout: .now() + 3) == .success, "synthetic upstream binds loopback")
+        guard let upstreamPort = upstream.port else {
+            upstream.cancel(); return
+        }
+        let upstreamPortValue = Int(upstreamPort.rawValue)
+        var transportConfig = AppConfiguration()
+        transportConfig.port = 28766
+        transportConfig.endpoint = "http://127.0.0.1:\(upstreamPortValue)/v1/chat/completions"
+        transportConfig.model = "synthetic-model"
+        let transportEngine = MetricsEngine()
+        let transportProxy = ProxyServer(engine: transportEngine)
+        let transportReady = DispatchSemaphore(value: 0)
+        transportProxy.onStatus = { status in if status.contains("监听 127.0.0.1") { transportReady.signal() } }
+        transportProxy.start(config: transportConfig, apiKey: "synthetic-upstream-key", localKey: "local-fixture")
+        defer { transportProxy.stop(); upstream.cancel() }
+        check(transportReady.wait(timeout: .now() + 3) == .success, "transport proxy binds loopback")
+        for streaming in [false, true] {
+            var outbound = URLRequest(url: URL(string: "http://127.0.0.1:28766/v1/chat/completions")!)
+            outbound.httpMethod = "POST"
+            outbound.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            outbound.setValue("Bearer local-fixture", forHTTPHeaderField: "Authorization")
+            outbound.httpBody = Data("{\"stream\":\(streaming),\"messages\":[{\"role\":\"user\",\"content\":\"fixture\"}]}".utf8)
+            let transportSem = DispatchSemaphore(value: 0)
+            var transportData = Data()
+            var transportResponse: HTTPURLResponse?
+            let task = URLSession.shared.dataTask(with: outbound) { data, response, _ in
+                transportData = data ?? Data()
+                transportResponse = response as? HTTPURLResponse
+                transportSem.signal()
+            }
+            task.resume()
+            guard transportSem.wait(timeout: .now() + 5) == .success else {
+                task.cancel()
+                throw StatError.message("Synthetic proxy transfer timed out")
+            }
+            let text = String(decoding: transportData, as: UTF8.self)
+            let correctPayload = streaming ? (text.contains("synthetic-event") && text.contains("[DONE]")) : text.contains("synthetic-ok")
+            check(transportResponse?.statusCode == 200 && correctPayload, "proxy transfers synthetic JSON/SSE response")
+            check(transportResponse?.value(forHTTPHeaderField: "X-Synthetic-Irrelevant") == nil,
+                  "proxy strips irrelevant upstream response headers")
+        }
+        let snapshot = transportEngine.snapshot()
+        check(snapshot.requests == 2 && snapshot.failures == 0 && snapshot.input == 18 && snapshot.output == 8,
+              "proxy accounts for authoritative totals from both JSON and completed SSE")
     }
 
     static func gatewayChecks() throws {

@@ -1796,6 +1796,124 @@ final class TokenHubQuotaStateTests: XCTestCase {
         XCTAssertEqual(permission.requests, 0)
     }
 
+    /// Compatibility state and local accounting retain independent Widget
+    /// provenance. This preview fixture does not publish to the App Group.
+    func testWidgetProjectionCompatibilityLifecycleAndLocalAccounting() async {
+        let now = Date(timeIntervalSince1970: 1_800_400_000)
+        let compatibilityClock = HubManualClock(now)
+        let (compatibility, scanner, _) = configuredModel(result(now: now), clock: compatibilityClock)
+        defer { compatibility.shutdown() }
+
+        compatibility.refreshTokenHubQuota()
+        await settle(compatibility, status: .connected)
+        let compatibilityProjection = compatibility.makeWidgetQuotaSnapshot(at: now)
+        XCTAssertEqual(compatibilityProjection.hubSource, .compatibility)
+        XCTAssertEqual(compatibilityProjection.hubState, .ready)
+        XCTAssertEqual(compatibilityProjection.observedAt, now)
+        XCTAssertEqual(compatibilityProjection.validUntil, now.addingTimeInterval(120))
+        XCTAssertNil(compatibilityProjection.local, "an empty local scan must not manufacture local Widget data")
+
+        compatibility.localSnapshot = LocalCodexSnapshot(input: 11, output: 7, total: 18,
+            sessionCount: 2, filesScanned: 1, isLimited: true, latestEventAt: nil,
+            fiveHour: nil, sevenDay: nil, knownThreadCount: 1, unknownThreadCount: 2)
+        let withLocal = compatibility.makeWidgetQuotaSnapshot(at: now)
+        XCTAssertEqual(withLocal.hubSource, .compatibility, "local accounting cannot relabel Hub provenance")
+        XCTAssertEqual(withLocal.local?.inputTokens, 11)
+        XCTAssertEqual(withLocal.local?.outputTokens, 7)
+        XCTAssertEqual(withLocal.local?.totalTokens, 18)
+        XCTAssertEqual(withLocal.local?.knownThreads, 1)
+        XCTAssertEqual(withLocal.local?.unknownThreads, 2)
+        XCTAssertEqual(withLocal.local?.isLimited, true)
+
+        scanner.nextResult = TokenHubQuotaResult(status: .targetNotRunning, snapshot: nil, failure: nil)
+        compatibility.refreshTokenHubQuota()
+        await settle(compatibility, status: .targetNotRunning)
+        let disconnected = compatibility.makeWidgetQuotaSnapshot(at: now)
+        XCTAssertEqual(disconnected.hubSource, .none)
+        XCTAssertEqual(disconnected.hubState, .unavailable)
+        XCTAssertNil(disconnected.observedAt)
+        XCTAssertNil(disconnected.validUntil)
+        XCTAssertNil(disconnected.fiveHour)
+        XCTAssertNil(disconnected.monthly)
+        XCTAssertNil(disconnected.resetVoucherCount)
+        compatibility.setTokenHubAutomaticReadingEnabled(false)
+        XCTAssertEqual(compatibility.tokenHubQuotaStatus, .disabled)
+        XCTAssertEqual(compatibility.makeWidgetQuotaSnapshot(at: now).hubState, .unavailable,
+            "disabled without a snapshot cannot claim a usable Widget Hub state")
+    }
+
+    /// The direct-source fixture reaches the real Widget projection with
+    /// malformed display values, which must be narrowed at the boundary.
+    func testWidgetProjectionDirectSourceNarrowsInvalidDisplayFields() async {
+        let now = Date(timeIntervalSince1970: 1_800_400_000)
+        let identity = TokenHubIdentity(pid: 94_000, bundleID: TokenHubTarget.bundleID,
+            executablePath: "/Applications/Synthetic widget projection Hub.app/Contents/MacOS/Hub")
+        let invalidSnapshot = TokenHubQuotaSnapshot(identity: identity,
+            fiveHour: TokenHubWindowQuota(kind: .fiveHour, usedAmount: -1, limitAmount: -10,
+                sourceSymbol: "too-long-symbol", usedPercent: 20, resetDisplay: "synthetic reset",
+                resetAt: now.addingTimeInterval(3600)),
+            sevenDay: TokenHubWindowQuota(kind: .sevenDay, usedAmount: 4, limitAmount: 10,
+                sourceSymbol: "$", usedPercent: 40, resetDisplay: "synthetic reset",
+                resetAt: now.addingTimeInterval(7200)),
+            monthly: TokenHubMonthlyUsage(usedAmount: -2, sourceSymbol: "$", limitAmount: 10,
+                resetAt: now.addingTimeInterval(7200)), resetVoucherCount: 3, observedAt: now)
+        let directSource = TokenHubDirectQuotaDependencies(discoverTarget: { identity },
+            identityIsCurrent: { $0 == identity }, fetch: { _, _ in invalidSnapshot })
+        let permission = HubTestPermission(); permission.trusted = false
+        let model = AppModel(preview: true, directQuota: directSource,
+            tokenHubPermissionProvider: permission)
+        defer { model.shutdown() }
+        model.config.dataSource = "localCodex"
+        model.config.refreshSeconds = 60
+        model.tokenHubAutomaticReadingEnabled = false
+        model.tokenHubNow = { now }
+        model.refreshTokenHubQuota()
+        await settle(model, status: .connected)
+
+        let projected = model.makeWidgetQuotaSnapshot(at: now)
+        XCTAssertEqual(projected.hubSource, .direct)
+        XCTAssertEqual(projected.hubState, .ready)
+        XCTAssertEqual(projected.observedAt, now)
+        XCTAssertEqual(projected.validUntil, now.addingTimeInterval(120))
+        XCTAssertEqual(projected.fiveHour?.remainingPercent, 80)
+        XCTAssertNil(projected.fiveHour?.usedAmount, "negative used amount cannot cross the Widget boundary")
+        XCTAssertNil(projected.fiveHour?.limitAmount, "negative limit cannot cross the Widget boundary")
+        XCTAssertNil(projected.fiveHour?.sourceSymbol, "long provenance labels are not Widget protocol values")
+        XCTAssertEqual(projected.sevenDay?.usedAmount, 4)
+        XCTAssertEqual(projected.sevenDay?.limitAmount, 10)
+        XCTAssertEqual(projected.sevenDay?.sourceSymbol, "$")
+        XCTAssertNil(projected.monthly, "negative monthly numeric data is rejected as unknown")
+        XCTAssertEqual(projected.resetVoucherCount, 3)
+        XCTAssertEqual(permission.requests, 0)
+    }
+
+    /// Fresh direct data retains source/timestamps when stale, while its
+    /// numeric Widget values and voucher count become unknown.
+    func testWidgetProjectionStaleDirectValuesBecomeUnknown() async {
+        let now = Date(timeIntervalSince1970: 1_800_400_000)
+        let directHarness = HubDirectHarness()
+        let directClock = HubManualClock(now)
+        let directPermission = HubTestPermission(); directPermission.trusted = false
+        let direct = directModel(directHarness, clock: directClock, permission: directPermission)
+        defer { direct.shutdown(); directHarness.finishPending() }
+        direct.refreshTokenHubQuota()
+        guard await waitForDirectRequests(1, harness: directHarness) else { return }
+        directHarness.complete(1)
+        await settle(direct, status: .connected)
+        directClock.now = now.addingTimeInterval(121)
+        direct.tick()
+        let staleDirect = direct.makeWidgetQuotaSnapshot(at: directClock.now)
+        XCTAssertEqual(staleDirect.hubSource, .direct)
+        XCTAssertEqual(staleDirect.hubState, .stale)
+        XCTAssertEqual(staleDirect.observedAt, now)
+        XCTAssertEqual(staleDirect.validUntil, now.addingTimeInterval(120))
+        XCTAssertNil(staleDirect.fiveHour, "stale direct values stay unknown in Widget projection")
+        XCTAssertNil(staleDirect.sevenDay)
+        XCTAssertNil(staleDirect.monthly)
+        XCTAssertNil(staleDirect.resetVoucherCount)
+        XCTAssertEqual(directPermission.requests, 0)
+    }
+
     private func result(now: Date) -> TokenHubQuotaResult {
         let window = TokenHubWindowObservation(titleSeen: true,
             usedPercentText: "已使用 37.5%", amountText: "$3.75 / $10.00",

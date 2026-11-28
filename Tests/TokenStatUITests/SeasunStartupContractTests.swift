@@ -11,6 +11,41 @@ import Vision
 /// PE approval, and after the product implementation provides this interface.
 @MainActor
 final class SeasunStartupContractTests: XCTestCase {
+    func testConfigStoreInputBoundariesAreReadOnlyAndFailClosed() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokenStatMenu-config-input-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let missing = root.appendingPathComponent("missing.plist")
+        XCTAssertNil(try ConfigStore.loadPreferences(at: missing))
+
+        let regular = root.appendingPathComponent("regular.plist")
+        let fixture = Data("fixture-preferences".utf8)
+        try fixture.write(to: regular)
+        XCTAssertEqual(try ConfigStore.loadPreferences(at: regular), fixture)
+        XCTAssertEqual(try Data(contentsOf: regular), fixture)
+
+        let link = root.appendingPathComponent("link.plist")
+        XCTAssertEqual(symlink(regular.path, link.path), 0)
+        XCTAssertEqual(try ConfigStore.loadPreferences(at: link), fixture)
+        XCTAssertEqual(try Data(contentsOf: regular), fixture, "symlink read must not mutate target")
+
+        let directory = root.appendingPathComponent("directory.plist")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try ConfigStore.loadPreferences(at: directory),
+                             "directory is not a regular preference file")
+
+        let exact = root.appendingPathComponent("exact.plist")
+        try Data(repeating: 0x70, count: 1_048_576).write(to: exact)
+        XCTAssertEqual(try ConfigStore.loadPreferences(at: exact)?.count, 1_048_576)
+        let oversized = root.appendingPathComponent("oversized.plist")
+        try Data(repeating: 0x70, count: 1_048_577).write(to: oversized)
+        XCTAssertThrowsError(try ConfigStore.loadPreferences(at: oversized),
+                             "preference input over 1 MiB must be rejected")
+        XCTAssertEqual(try Data(contentsOf: oversized).count, 1_048_577,
+                       "rejection must not truncate or rewrite the fixture")
+    }
+
     private final class ByteCounter: @unchecked Sendable {
         var yielded = 0
     }

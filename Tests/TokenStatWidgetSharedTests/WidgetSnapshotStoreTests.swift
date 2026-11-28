@@ -216,4 +216,46 @@ final class WidgetSnapshotStoreTests: XCTestCase {
         XCTAssertGreaterThan(owned.size, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
     }
+
+    func testRemoveOwnedDeletesOnlyCurrentGenerationAndMissingIsSafe() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokenstat-widget-remove-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dirfd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(dirfd, 0)
+        defer { close(dirfd) }
+
+        let owned = try WidgetSnapshotStore.write(Data("owned".utf8), replacing: nil, directory: dirfd)
+        try WidgetSnapshotStore.removeOwned(owned, directory: dirfd)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(WidgetSnapshotStore.fileName).path))
+        XCTAssertNil(WidgetSnapshotStore.claimExisting(directory: dirfd))
+
+        XCTAssertThrowsError(try WidgetSnapshotStore.removeOwned(owned, directory: dirfd)) { error in
+            XCTAssertEqual(error as? WidgetSnapshotStore.StoreError, .existingObject)
+        }
+    }
+
+    func testAtomicReplacementRemovesValidTemporaryAndLeavesCommittedBytes() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokenstat-widget-atomic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let stale = root.appendingPathComponent(WidgetSnapshotStore.temporaryName)
+        try Data("incomplete".utf8).write(to: stale)
+        XCTAssertEqual(chmod(stale.path, 0o600), 0)
+        let dirfd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(dirfd, 0)
+        defer { close(dirfd) }
+
+        let snapshot = WidgetQuotaSnapshot(writtenAt: Date(timeIntervalSince1970: 1_800_000_000),
+            observedAt: nil, validUntil: nil, hubSource: .none, hubState: .unavailable,
+            fiveHour: nil, sevenDay: nil, monthly: nil, local: nil)
+        let encoded = try WidgetSnapshotCodec.encode(snapshot)
+        let ownership = try WidgetSnapshotStore.write(encoded, replacing: nil, directory: dirfd)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(WidgetSnapshotStore.fileName)), encoded)
+        XCTAssertEqual(try WidgetSnapshotStore.read(directory: dirfd), snapshot)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        try WidgetSnapshotStore.removeOwned(ownership, directory: dirfd)
+    }
 }
