@@ -6,6 +6,51 @@ final class DevWidgetProbeTests: XCTestCase {
     private let team = "ABCDE12345.com.tupig.TokenStatMenu.DevWidgetTest"
     private let nowMs: Int64 = 1_800_000_000_000
 
+    func testHostRunnerWritesSyntheticSampleAndAuditsIo() throws {
+        var written: Data?
+        let result = try XCTUnwrap(DevProbeHostRunner.run(["--widget-probe=1"],
+            configured: { self.team }, entitlements: { [self.team] }, authorize: { true },
+            nowMs: { self.nowMs }, pid: 7, makeSample: { sample, time in
+                XCTAssertEqual(sample, 1); XCTAssertEqual(time, self.nowMs)
+                return DevWidgetSnapshot.sample(sample, atMs: time)
+            }, write: { data, io in
+                written = data
+                io.enteringContainerLookup(); io.enteringSnapshotWrite()
+            }))
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(result.reason, "none")
+        XCTAssertNotNil(written)
+        XCTAssertEqual(result.trace, ["classify", "guard", "write"])
+        XCTAssertEqual(result.io["containerLookups"], 1)
+        XCTAssertEqual(result.io["snapshotWrites"], 1)
+    }
+
+    func testHostRunnerMapsInjectedWriteFailureAndDoesNotClaimSuccess() throws {
+        enum FixtureError: Error { case denied }
+        let result = try XCTUnwrap(DevProbeHostRunner.run(["--widget-probe=2"],
+            configured: { self.team }, entitlements: { [self.team] }, authorize: { true },
+            nowMs: { self.nowMs }, pid: 8, write: { _, _ in throw FixtureError.denied }))
+        XCTAssertEqual(result.exitCode, 74)
+        XCTAssertEqual(result.reason, "ioFailure")
+        XCTAssertFalse(result.trace.contains("success"))
+        XCTAssertEqual(result.terminalEvent.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["event"] as? String, "failure")
+    }
+
+    func testSnapshotReaderSeparatesGuardMalformedAndValidSyntheticRead() throws {
+        let guarded = DevProbeSnapshotReader.read(guardReason: { "containerUnavailable" }, nowMs: nowMs, pid: 9) { _ in
+            XCTFail("guard rejection must not read"); return Data()
+        }
+        XCTAssertNil(guarded.snapshot)
+        XCTAssertNotNil(guarded.event)
+
+        let invalid = DevProbeSnapshotReader.read(guardReason: { nil }, nowMs: nowMs, pid: 9) { _ in Data("{}".utf8) }
+        XCTAssertNil(invalid.snapshot)
+        let validData = try XCTUnwrap(DevWidgetSnapshot.sample(1, atMs: nowMs))
+        let valid = DevProbeSnapshotReader.read(guardReason: { nil }, nowMs: nowMs, pid: 9) { _ in validData }
+        XCTAssertNotNil(valid.snapshot)
+        XCTAssertNotNil(valid.event)
+    }
+
     func testDevelopmentRefreshPolicyIsBoundedAndSchedulesExpiry() throws {
         let now = Date(timeIntervalSince1970: Double(nowMs) / 1000)
         XCTAssertEqual(DevWidgetRefreshPolicy.nextRefresh(after: now), now.addingTimeInterval(300))

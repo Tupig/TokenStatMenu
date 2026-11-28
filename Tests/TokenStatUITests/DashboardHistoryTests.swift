@@ -148,7 +148,8 @@ final class DashboardHistoryTests: XCTestCase {
                 completedAt: now.addingTimeInterval(-7200)))
     }
 
-    private func render<V: View>(_ content: V, dark: Bool) throws -> Render {
+    private func render<V: View>(_ content: V, dark: Bool,
+                                 permitsCompactEmptyHeight: Bool = false) throws -> Render {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let root = content.environment(\.colorScheme, dark ? .dark : .light)
             .frame(width: 460).fixedSize(horizontal: false, vertical: true)
@@ -160,7 +161,13 @@ final class DashboardHistoryTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let fitted = host.fittingSize
         XCTAssertEqual(fitted.width, 460, accuracy: 0.5)
-        XCTAssertGreaterThan(fitted.height, 90, "the compact render must include the quota card and status")
+        if permitsCompactEmptyHeight {
+            // A direct empty-state card has no quota rows and intentionally fits the
+            // compact 90pt surface exactly. Other review renders keep the stricter guard.
+            XCTAssertGreaterThanOrEqual(fitted.height, 90, "the empty card must retain its compact surface")
+        } else {
+            XCTAssertGreaterThan(fitted.height, 90, "the compact render must include the quota card and status")
+        }
         XCTAssertLessThan(fitted.height, 4000)
         let bounds = NSRect(x: 0, y: 0, width: 460, height: ceil(fitted.height))
         let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -264,6 +271,89 @@ final class DashboardHistoryTests: XCTestCase {
             }
         }
         XCTAssertEqual(f.permission.requests, 0)
+    }
+
+    /// These are synthetic card-only renders, deliberately not image baselines. They exercise
+    /// the branches that cannot be represented by a single fresh numeric dashboard fixture:
+    /// compatibility provenance, an empty result, reset-expired history, future observations,
+    /// and state-only unlimited/exceeded windows.
+    func testC30TokenHubQuotaCardRendersNonCurrentAndExplicitStateVariants() throws {
+        let now = Date(timeIntervalSince1970: 1_799_000_000)
+        let identity = TokenHubIdentity(pid: 930, bundleID: TokenHubTarget.bundleID,
+            executablePath: "/Applications/Synthetic C30 Hub.app/Contents/MacOS/Hub")
+        let numericFive = TokenHubWindowQuota(kind: .fiveHour, usedAmount: 3, limitAmount: 10,
+            sourceSymbol: "🪙", usedPercent: 30, resetDisplay: "synthetic active reset",
+            resetAt: now.addingTimeInterval(3600))
+        let numericSeven = TokenHubWindowQuota(kind: .sevenDay, usedAmount: 12, limitAmount: 20,
+            sourceSymbol: "🪙", usedPercent: 60, resetDisplay: "synthetic active reset",
+            resetAt: now.addingTimeInterval(7200))
+        let numericMonthly = TokenHubMonthlyUsage(usedAmount: 4, sourceSymbol: "🪙",
+            limitAmount: 20, resetAt: now.addingTimeInterval(7200))
+        func snapshot(observedAt: Date, five: TokenHubWindowQuota?, seven: TokenHubWindowQuota?,
+                      states: [TokenHubQuotaField: TokenHubQuotaValueState]) -> TokenHubQuotaSnapshot {
+            TokenHubQuotaSnapshot(identity: identity, fiveHour: five, sevenDay: seven,
+                monthly: numericMonthly, resetVoucherCount: 0, observedAt: observedAt, states: states)
+        }
+        func card(_ projection: TokenHubQuotaPresentation, direct: Bool = true) -> TokenHubQuotaCard {
+            TokenHubQuotaCard(presentation: projection, status: "synthetic status", enabled: true,
+                refreshSeconds: 60, directSource: direct)
+        }
+        func renderCard(_ value: TokenHubQuotaCard, permitsCompactEmptyHeight: Bool = false) throws -> Render {
+            try render(value.groupBoxStyle(PanelCardStyle()).padding(14), dark: false,
+                permitsCompactEmptyHeight: permitsCompactEmptyHeight)
+        }
+
+        let current = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
+            five: numericFive, seven: numericSeven, states: [:]), now: now,
+            refreshSeconds: 60)
+        let compatibility = card(current, direct: false)
+        XCTAssertTrue(compatibility.presentation.snapshotFresh)
+        XCTAssertNotNil(compatibility.snapshot)
+        let compatibilityImage = try renderCard(compatibility)
+
+        let empty = TokenHubQuotaCard(snapshot: nil, status: "synthetic unavailable", enabled: true,
+            refreshSeconds: 60, directSource: true)
+        XCTAssertNil(empty.snapshot)
+        XCTAssertEqual(empty.emptyStateText, "synthetic unavailable")
+        let emptyImage = try renderCard(empty, permitsCompactEmptyHeight: true)
+
+        let expiredFive = TokenHubWindowQuota(kind: .fiveHour, usedAmount: 3, limitAmount: 10,
+            sourceSymbol: "🪙", usedPercent: 30, resetDisplay: "synthetic expired reset",
+            resetAt: now.addingTimeInterval(-1))
+        let expired = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now,
+            five: expiredFive, seven: numericSeven, states: [:]), now: now, refreshSeconds: 60)
+        XCTAssertTrue(expired.fiveHour?.resetPassed == true)
+        XCTAssertNil(card(expired).snapshot?.fiveHour, "reset-passed raw data is not current card data")
+        let expiredImage = try renderCard(card(expired))
+
+        let future = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now.addingTimeInterval(300),
+            five: numericFive, seven: numericSeven, states: [:]), now: now, refreshSeconds: 60)
+        XCTAssertTrue(future.futureObservation)
+        XCTAssertNil(card(future).snapshot, "future observations cannot be exposed as current card data")
+        let futureImage = try renderCard(card(future))
+
+        let stateOnly = TokenHubQuotaPresentation.project(snapshot: snapshot(observedAt: now, five: nil,
+            seven: nil, states: [.fiveHour: .unlimited(resetAt: now.addingTimeInterval(3600)),
+                                  .sevenDay: .exceeded(resetAt: now.addingTimeInterval(7200))]),
+            now: now, refreshSeconds: 60)
+        let stateCard = card(stateOnly)
+        XCTAssertEqual(stateCard.snapshot?.states, stateOnly.states,
+            "fresh explicit states must remain visible even without numeric windows")
+        let stateImage = try renderCard(stateCard)
+
+        for image in [compatibilityImage, expiredImage, futureImage, stateImage] {
+            XCTAssertGreaterThan(image.png.count, 4000)
+            XCTAssertGreaterThan(image.points.height, 90)
+        }
+        XCTAssertGreaterThan(emptyImage.png.count, 4000)
+        XCTAssertGreaterThanOrEqual(emptyImage.points.height, 90,
+            "the valid direct empty state retains a non-collapsed compact card")
+        XCTAssertNotEqual(compatibilityImage.png, emptyImage.png,
+            "compatibility provenance and an empty result must not collapse to one render")
+        XCTAssertNotEqual(expiredImage.png, futureImage.png,
+            "reset-expired history and a future-time rejection are distinct user-facing states")
+        XCTAssertNotEqual(futureImage.png, stateImage.png,
+            "explicit unlimited/exceeded states must remain distinguishable from time abnormalities")
     }
 
     func testC29AccountingLabelsRenderForLimitedAndCompleteSyntheticSnapshots() async throws {

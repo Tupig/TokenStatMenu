@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 import XCTest
-import TokenStatCore
 import Vision
+@testable import TokenStatCore
 @testable import TokenStatMenu
 
 /// BP10b executable checks for the formal app boundary. These intentionally
@@ -11,6 +11,60 @@ import Vision
 /// PE approval, and after the product implementation provides this interface.
 @MainActor
 final class SeasunStartupContractTests: XCTestCase {
+    private final class ByteCounter: @unchecked Sendable {
+        var yielded = 0
+    }
+
+    private struct CountingBytes: AsyncSequence, Sendable {
+        typealias Element = UInt8
+        let count: Int
+        let counter: ByteCounter
+
+        struct Iterator: AsyncIteratorProtocol {
+            var remaining: Int
+            let counter: ByteCounter
+            mutating func next() async throws -> UInt8? {
+                guard remaining > 0 else { return nil }
+                remaining -= 1
+                counter.yielded += 1
+                return 0x78
+            }
+        }
+
+        func makeAsyncIterator() -> Iterator {
+            Iterator(remaining: count, counter: counter)
+        }
+    }
+
+    func testResponseBodyCollectorAcceptsEmptyAndExactLimitWithoutOverconsuming() async throws {
+        let emptyCounter = ByteCounter()
+        let empty = try await TokenHubDirectQuotaClient.collectResponseBody(
+            CountingBytes(count: 0, counter: emptyCounter))
+        XCTAssertTrue(empty.isEmpty)
+        XCTAssertEqual(emptyCounter.yielded, 0)
+
+        let counter = ByteCounter()
+        let exact = try await TokenHubDirectQuotaClient.collectResponseBody(
+            CountingBytes(count: TokenHubDirectQuotaClient.maximumResponseBytes, counter: counter))
+        XCTAssertEqual(exact.count, TokenHubDirectQuotaClient.maximumResponseBytes)
+        XCTAssertEqual(counter.yielded, TokenHubDirectQuotaClient.maximumResponseBytes)
+    }
+
+    func testResponseBodyCollectorStopsAtFirstByteOverLimitWithTypedError() async {
+        let counter = ByteCounter()
+        do {
+            _ = try await TokenHubDirectQuotaClient.collectResponseBody(
+                CountingBytes(count: TokenHubDirectQuotaClient.maximumResponseBytes + 2, counter: counter))
+            XCTFail("body over the limit must fail")
+        } catch let error as TokenHubDirectQuotaFailure {
+            XCTAssertEqual(error, .responseTooLarge)
+            XCTAssertEqual(counter.yielded, TokenHubDirectQuotaClient.maximumResponseBytes + 1,
+                           "collector must stop after consuming the first out-of-bounds byte")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+    }
+
     func testUpdaterDefaultSourceIsFixedProjectReleasesHTTPSPage() throws {
         let url = try XCTUnwrap(AppUpdateSource.projectReleasesURL)
         XCTAssertEqual(url.absoluteString, "https://github.com/Tupig/TokenStatMenu/releases")

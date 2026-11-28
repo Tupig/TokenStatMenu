@@ -50,6 +50,26 @@ import TokenStatCore
         check(ndjsonKept.count == 2 && String(decoding: ndjsonKept[0], as: UTF8.self) == "{\"a\":1}"
             && String(decoding: ndjsonKept[1], as: UTF8.self) == "{\"b\":2}",
             "an oversized NDJSON line drops only that line")
+
+        // Malformed/non-data SSE metadata must be ignored, while a truncated
+        // data event is emitted only when EOF explicitly flushes it.
+        var malformed = StreamParser(format: .sse)
+        let ignored = try malformed.feed(json("event: message\nid: 7\nretry: nope\nnot-data\n\n"))
+        check(ignored.isEmpty, "SSE metadata and unknown fields never become frames")
+        let unfinishedFrames = try malformed.feed(json("data: {\"partial\":"))
+        check(unfinishedFrames.isEmpty, "unfinished SSE data waits for a delimiter")
+        let flushed = try malformed.feed(json("1}"), eof: true)
+        check(flushed.count == 1 && String(decoding: flushed[0], as: UTF8.self) == "{\"partial\":1}",
+            "EOF flushes a truncated final SSE event exactly once")
+        let repeatedEOF = try malformed.feed(Data(), eof: true)
+        check(repeatedEOF.isEmpty, "repeated EOF does not duplicate a frame")
+
+        var ndjsonMalformed = StreamParser(format: .ndjson)
+        let ndjsonTrailing = try ndjsonMalformed.feed(json("\nnot-json\n{\"ok\":true}"), eof: true)
+        check(ndjsonTrailing.count == 2
+            && String(decoding: ndjsonTrailing[0], as: UTF8.self) == "not-json"
+            && String(decoding: ndjsonTrailing[1], as: UTF8.self) == "{\"ok\":true}",
+            "NDJSON preserves nonempty synthetic lines and flushes the final line")
         let ollama = try UsageDecoder.decode(native[1], streaming: true)
         check(ollama.usage?.total == 30 && ollama.serverOutputTPS == 5, "Ollama final usage and server TPS")
         let responses = try UsageDecoder.decode(json("{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":9}}}"), streaming: true)
@@ -154,6 +174,33 @@ import TokenStatCore
         do { var h = HTTPDecoder(); _ = try h.feed(json("POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")); check(false, "ambiguous framing should fail") } catch { check(true, "ambiguous framing rejected") }
         do { var h = HTTPDecoder(); _ = try h.feed(json("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n")); check(false, "negative body should fail") } catch { check(true, "negative body rejected") }
         do { var c = config; c.endpoint = "http://example.org/v1/chat/completions"; _ = try c.validated(); check(false, "remote plaintext should fail") } catch { check(true, "remote plaintext guard") }
+        do {
+            var c = config; c.endpoint = "https://example.org/v1/chat/completions"
+            let validated = try c.validated()
+            check(validated.endpoint == c.endpoint, "fixture HTTPS endpoint is accepted")
+        } catch { check(false, "fixture HTTPS endpoint is accepted") }
+        do {
+            var c = config; c.endpoint = "http://example.org/v1/chat/completions"; c.allowInsecureHTTP = true
+            let validated = try c.validated()
+            check(validated.allowInsecureHTTP, "remote HTTP requires explicit opt-in")
+        } catch { check(false, "remote HTTP explicit opt-in") }
+        let baseURL = URLComponents(string: "http://example.org/v1/chat/completions")!
+        var userInfoURL = baseURL
+        userInfoURL.user = "synthetic-user"
+        userInfoURL.password = "synthetic-password"
+        var fragmentURL = baseURL
+        fragmentURL.fragment = "synthetic-fragment"
+        for (label, components) in [("userinfo", userInfoURL), ("fragment", fragmentURL)] {
+            var c = config
+            c.endpoint = components.string!
+            c.allowInsecureHTTP = true
+            do { _ = try c.validated(); check(false, "URL containing \(label) should be rejected") }
+            catch { check(true, "URL containing \(label) was rejected") }
+        }
+        do { var c = config; c.port = 1023; _ = try c.validated(); check(false, "low proxy port rejected") }
+        catch { check(true, "low proxy port rejected") }
+        do { var c = config; c.endpoint = "http://127.0.0.1:18765/v1/chat/completions"; _ = try c.validated(); check(false, "self-referencing upstream rejected") }
+        catch { check(true, "self-referencing upstream rejected") }
         let url = try config.upstreamURL(for: "/v1/responses")
         check(url.path == "/v1/responses", "upstream route mapping")
         let concurrent = MetricsEngine(), prices = config

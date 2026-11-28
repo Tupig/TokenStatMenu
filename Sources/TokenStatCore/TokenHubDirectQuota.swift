@@ -290,6 +290,7 @@ public struct TokenHubDirectQuotaHTTPResponse: Sendable {
 
 /// 可注入客户端使解析测试无需联网，换取的访问令牌仅在本次刷新期间保留。
 public struct TokenHubDirectQuotaClient: Sendable {
+    static let maximumResponseBytes = 1_048_576
     public typealias Request = @Sendable (URL, String) async throws -> TokenHubDirectQuotaHTTPResponse
     public typealias CallbackRequest = @Sendable (URL) async throws -> String
     private let request: Request
@@ -367,7 +368,7 @@ public struct TokenHubDirectQuotaClient: Sendable {
             }
             throw TokenHubDirectQuotaFailure.httpStatus(response.statusCode)
         }
-        guard response.data.count <= 1_048_576 else { throw TokenHubDirectQuotaFailure.responseTooLarge }
+        guard response.data.count <= Self.maximumResponseBytes else { throw TokenHubDirectQuotaFailure.responseTooLarge }
         try Self.requireUnchangedSettings(settings, home: home, now: nowProvider())
         let decoded = try selection.isDirect
             ? TokenHubDirectQuotaDecoder.decodeSubscriptionUsage(response.data, identity: identity, now: observedAt)
@@ -387,7 +388,7 @@ public struct TokenHubDirectQuotaClient: Sendable {
         do {
             let response = try await request(url, access)
             guard (200..<300).contains(response.statusCode),
-                  response.data.count <= 1_048_576 else { return nil }
+                  response.data.count <= Self.maximumResponseBytes else { return nil }
             return TokenHubResetVoucherDecoder.decode(response.data)
         } catch {
             return nil
@@ -429,7 +430,7 @@ public struct TokenHubDirectQuotaClient: Sendable {
     private static func selectedQuotaEndpoint(_ response: TokenHubDirectQuotaHTTPResponse,
                                                direct: TokenHubDirectQuotaEndpoint,
                                                baseURL: URL, now: Date) throws -> (url: URL, isDirect: Bool) {
-        guard (200..<300).contains(response.statusCode), response.data.count <= 1_048_576,
+        guard (200..<300).contains(response.statusCode), response.data.count <= Self.maximumResponseBytes,
               let root = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
               let code = root["code"] as? NSNumber, CFGetTypeID(code) != CFBooleanGetTypeID(),
               code.stringValue == "0", let data = root["data"] as? [String: Any],
@@ -440,7 +441,7 @@ public struct TokenHubDirectQuotaClient: Sendable {
             if !(200..<300).contains(response.statusCode) {
                 throw TokenHubDirectQuotaFailure.httpStatus(response.statusCode)
             }
-            if response.data.count > 1_048_576 { throw TokenHubDirectQuotaFailure.responseTooLarge }
+            if response.data.count > Self.maximumResponseBytes { throw TokenHubDirectQuotaFailure.responseTooLarge }
             throw TokenHubDirectQuotaFailure.malformedResponse
         }
         let isDirect = raw.boolValue
@@ -507,13 +508,33 @@ public struct TokenHubDirectQuotaClient: Sendable {
         let delegate = TokenHubRedirectBlocker(host: url.host?.lowercased())
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw TokenHubDirectQuotaFailure.transportFailed }
         guard http.url?.host?.lowercased() == url.host?.lowercased() else {
             throw TokenHubDirectQuotaFailure.endpointRejected
         }
+        // Non-success responses are intentionally not buffered: callers only
+        // consume status and Retry-After, and an untrusted error body must not
+        // become an unbounded allocation.
+        guard (200..<300).contains(http.statusCode) else {
+            return TokenHubDirectQuotaHTTPResponse(statusCode: http.statusCode, data: Data(),
+                retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+        }
+        let data = try await Self.collectResponseBody(bytes)
         return TokenHubDirectQuotaHTTPResponse(statusCode: http.statusCode, data: data,
             retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+    }
+
+    static func collectResponseBody<Bytes: AsyncSequence>(_ bytes: Bytes) async throws -> Data
+    where Bytes.Element == UInt8 {
+        var data = Data(); data.reserveCapacity(64 * 1024)
+        for try await byte in bytes {
+            guard data.count < maximumResponseBytes else {
+                throw TokenHubDirectQuotaFailure.responseTooLarge
+            }
+            data.append(byte)
+        }
+        return data
     }
 
     private static func liveCallbackRequest(url: URL) async throws -> String {

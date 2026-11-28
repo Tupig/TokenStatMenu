@@ -680,6 +680,44 @@ private final class HubManualClock {
     init(_ now: Date) { self.now = now }
 }
 
+/// Default-CI timing seam for direct-refresh recovery tests. It intentionally
+/// owns no wall-clock or production scheduler state.
+private final class DirectRefreshTestClock: @unchecked Sendable {
+    private let storage = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+    var now: TimeInterval { storage.withLock { $0 } }
+    func set(_ value: TimeInterval) { storage.withLock { $0 = value } }
+}
+
+@MainActor
+private final class DirectRefreshTestScheduler {
+    private struct Entry {
+        let deadline: TimeInterval
+        let operation: @MainActor () -> Void
+        var cancelled: Bool
+    }
+
+    private var elapsed: TimeInterval = 0
+    private var entries: [UUID: Entry] = [:]
+    var activeCount: Int { entries.values.filter { !$0.cancelled }.count }
+    func activeCount(at deadline: TimeInterval) -> Int {
+        entries.values.filter { !$0.cancelled && $0.deadline == deadline }.count
+    }
+    func schedule(_ delay: TimeInterval, _ operation: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+        let identifier = UUID()
+        entries[identifier] = Entry(deadline: elapsed + delay, operation: operation, cancelled: false)
+        return { [weak self] in self?.entries[identifier]?.cancelled = true }
+    }
+    func advance(to value: TimeInterval) {
+        precondition(value >= elapsed)
+        elapsed = value
+        let due = entries.filter { !$0.value.cancelled && $0.value.deadline <= value }
+        for (identifier, entry) in due.sorted(by: { $0.value.deadline < $1.value.deadline }) {
+            entries.removeValue(forKey: identifier)
+            entry.operation()
+        }
+    }
+}
+
 /// Replaces only process discovery and the external direct fetch. All source
 /// selection, lifecycle, freshness and late-result handling remain in AppModel.
 @MainActor
@@ -1621,6 +1659,68 @@ final class TokenHubQuotaStateTests: XCTestCase {
         harness.complete(2)
         await waitForDirectObservation(model, at: clock.now)
         XCTAssertEqual(permission.requests, 0)
+    }
+
+    /// This is deliberately outside the BP38 compile flags: normal CI must
+    /// cover a wake/network signal while a direct-worker Retry-After cooldown
+    /// is active, and must prove the coalesced retry returns to the cadence.
+    func testDirectRefreshSignalCoalescesBehindRetryAfterAndThenRecovers() async {
+        let now = Date(timeIntervalSince1970: 1_800_300_000)
+        let monotonic = DirectRefreshTestClock()
+        let scheduler = DirectRefreshTestScheduler()
+        let calls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let identity = TokenHubIdentity(pid: 93_000, bundleID: TokenHubTarget.bundleID,
+            executablePath: "/Applications/Synthetic recovery Hub.app/Contents/MacOS/Hub")
+        let recovered = TokenHubQuotaSnapshot(identity: identity,
+            fiveHour: TokenHubWindowQuota(kind: .fiveHour, usedAmount: 2, limitAmount: 10,
+                sourceSymbol: "🪙", usedPercent: 20, resetDisplay: "synthetic reset",
+                resetAt: now.addingTimeInterval(3600)),
+            sevenDay: nil, monthly: nil, observedAt: now)
+        let direct = TokenHubDirectQuotaDependencies(discoverTarget: { identity },
+            identityIsCurrent: { $0 == identity }, fetch: { _, _ in recovered },
+            workerFetch: { _ in
+                let call = calls.withLock { value -> Int in value += 1; return value }
+                if call == 1 { throw TokenHubDirectQuotaFailure.rateLimited(180) }
+                return DirectQuotaTransportSnapshot(snapshot: recovered)
+            })
+        let permission = HubTestPermission(); permission.trusted = false
+        let timing = AppModelTimingDependencies(wallNow: { now }, monotonicNow: { monotonic.now },
+            schedule: { delay, operation in scheduler.schedule(delay, operation) })
+        let model = AppModel(preview: true, timing: timing, directQuota: direct,
+            tokenHubPermissionProvider: permission,
+            tokenHubAXSource: HubTestScanner(result: TokenHubQuotaResult(
+                status: .targetNotRunning, snapshot: nil, failure: nil)).source)
+        defer { model.shutdown() }
+        model.config.dataSource = "localCodex"
+        model.config.refreshSeconds = 60
+        model.tokenHubAutomaticReadingEnabled = false
+
+        model.refreshTokenHubQuota(observationNow: now)
+        await settle(model, status: .accessFailed)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        XCTAssertEqual(model.tokenHubQuotaStatus, .accessFailed)
+        XCTAssertEqual(model.tokenHubDirectFailure, .rateLimited(180))
+        XCTAssertNil(model.tokenHubQuotaSnapshot)
+        XCTAssertEqual(scheduler.activeCount(at: 180), 1, "Retry-After sets one delayed retry")
+
+        model.tokenHubRefreshSignal()
+        model.tokenHubRefreshSignal()
+        XCTAssertEqual(scheduler.activeCount, 1, "wake/network signals coalesce while cooldown is pending")
+        XCTAssertEqual(scheduler.activeCount(at: 180), 1, "signals cannot bypass the server retry deadline")
+        monotonic.set(179)
+        scheduler.advance(to: 179)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+
+        monotonic.set(180)
+        scheduler.advance(to: 180)
+        await settle(model, status: .connected)
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+        XCTAssertTrue(model.tokenHubQuotaIsDirect)
+        XCTAssertEqual(model.tokenHubQuotaSnapshot?.fiveHour?.usedAmount, Decimal(2))
+        XCTAssertEqual(model.lastSuccessfulTokenHubReadAt, now)
+        XCTAssertEqual(scheduler.activeCount(at: 240), 1,
+            "a successful retry resets direct polling to the configured interval")
+        XCTAssertEqual(permission.requests, 0, "unattended recovery never requests Accessibility access")
     }
 
     func testLateAXFallbackCannotOverwriteNewerDirectObservation() async {
