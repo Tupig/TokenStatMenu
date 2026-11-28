@@ -5,18 +5,27 @@ import SwiftUI
 /// 将视图构建留在 UI 层，测试可用模拟模型包装实际构建器。
 struct StatusBarContentFactories {
     let dashboard: @MainActor (AppModel) -> NSViewController
+    /// Production-only factory that lets the SwiftUI view report its unconstrained content size.
+    /// Test factories keep the simple dashboard closure and are not coupled to popover resizing.
+    let adaptiveDashboard: (@MainActor (AppModel, @escaping @MainActor (CGSize) -> Void) -> NSViewController)?
     let tooltip: @MainActor (AppModel) -> String
     let projectedTooltip: (@MainActor (AppModel, Date, TokenHubQuotaPresentation) -> String)?
     init(dashboard: @escaping @MainActor (AppModel) -> NSViewController,
          tooltip: @escaping @MainActor (AppModel) -> String,
-         projectedTooltip: (@MainActor (AppModel, Date, TokenHubQuotaPresentation) -> String)? = nil) {
-        self.dashboard = dashboard; self.tooltip = tooltip; self.projectedTooltip = projectedTooltip
+         projectedTooltip: (@MainActor (AppModel, Date, TokenHubQuotaPresentation) -> String)? = nil,
+         adaptiveDashboard: (@MainActor (AppModel, @escaping @MainActor (CGSize) -> Void) -> NSViewController)? = nil) {
+        self.dashboard = dashboard; self.adaptiveDashboard = adaptiveDashboard
+        self.tooltip = tooltip; self.projectedTooltip = projectedTooltip
     }
     static var production: StatusBarContentFactories {
         StatusBarContentFactories(dashboard: { NSHostingController(rootView: DashboardView(model: $0)) },
             tooltip: { $0.menuTooltip },
             projectedTooltip: { model, now, projection in
                 model.menuTooltip(at: now, quotaPresentation: projection)
+            },
+            adaptiveDashboard: { model, reportContentSize in
+                NSHostingController(rootView: DashboardView(model: model,
+                    preferredContentSizeChanged: reportContentSize))
             })
     }
 }
@@ -32,6 +41,7 @@ struct StatusBarContentFactories {
     private var lastTitle = ""
     private var lastColor: NSColor?
     private var lastDiagnostic = Date.distantPast
+    private var lastIntrinsicPanelSize = CGSize.zero
     private let diagnosticsURL: URL?
     init(model: AppModel, factories: StatusBarContentFactories = .production,
          diagnosticsURL: URL? = StatusBarController.commandLineDiagnosticsURL()) {
@@ -87,8 +97,12 @@ struct StatusBarContentFactories {
         model.pruneHistoryBeforePanelDisplay()
         // 首次打开前不创建 SwiftUI 概览，创建后复用，以保留设置状态。
         if popover.contentViewController == nil {
-            popover.contentViewController = factories.dashboard(model)
+            popover.contentViewController = factories.adaptiveDashboard?(model, { [weak self] size in
+                self?.lastIntrinsicPanelSize = size
+                self?.updatePopoverSize()
+            }) ?? factories.dashboard(model)
         }
+        updatePopoverSize()
         model.panelVisible = true
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -99,6 +113,21 @@ struct StatusBarContentFactories {
         }
     }
     func popoverDidClose(_ notification: Notification) { model.panelVisible = false }
+
+    private func updatePopoverSize() {
+        guard factories.adaptiveDashboard != nil else { return }
+        let intrinsic = lastIntrinsicPanelSize == .zero ? PanelMetrics.size : lastIntrinsicPanelSize
+        let preferred = PanelMetrics.preferredContentSize(intrinsic: intrinsic,
+            availableHeight: availablePopoverHeight())
+        guard preferred != popover.contentSize else { return }
+        popover.contentSize = preferred
+    }
+
+    private func availablePopoverHeight() -> CGFloat {
+        let screen = item.button?.window?.screen ?? NSScreen.main
+        // Leave a small, stable margin for the menu bar and the popover arrow.
+        return screen.map { $0.visibleFrame.height - 96 } ?? PanelMetrics.size.height
+    }
     /// 集成测试可显式启用本地诊断，只输出允许的布尔值和资源计数。
     private func writeDiagnosticsIfRequested(at now: Date, projection: TokenHubQuotaPresentation) {
         guard let url = diagnosticsURL, now.timeIntervalSince(lastDiagnostic) >= 1 else { return }

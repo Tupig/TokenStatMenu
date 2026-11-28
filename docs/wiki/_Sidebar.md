@@ -16,4 +16,4 @@
 
 ---
 
-[主仓库 · Repository](https://github.com/Tupig/TokenStatMenu) · [下载 · Releases](https://github.com/Tupig/TokenStatMenu/releases) · [Homebrew Tap](https://github.com/Tupig/homebrew-tokenstatmenu)
+[主仓库 · Repository](https://github.com/Tupig/TokenStatMenu) · [下载 · Releases](https://github.com/Tupig/TokenStatMenu/releases)

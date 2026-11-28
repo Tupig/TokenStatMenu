@@ -60,7 +60,13 @@ struct TokenStatMark: View {
 }
 
 enum PanelMetrics {
+    /// Legacy fixed canvas for deterministic previews and snapshot tests. Production popovers
+    /// use the content's intrinsic height instead.
     static let size = CGSize(width: 300, height: 420)
+    static func preferredContentSize(intrinsic: CGSize, availableHeight: CGFloat) -> CGSize {
+        CGSize(width: size.width,
+               height: max(1, min(ceil(intrinsic.height), floor(availableHeight))))
+    }
 }
 
 /// 顶部操作不使用强调色，使设置和退出按钮在获取键盘焦点时仍保持中性、对称。

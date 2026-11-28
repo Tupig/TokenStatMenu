@@ -39,25 +39,16 @@
 
 ## 安装、更新、卸载
 
-需要 macOS 13 或更新版本，以及 Homebrew 和完整 Xcode 15+。先启动并登录 Seasun Token Hub。后台额度读取不需要辅助功能权限。
+支持 Apple Silicon（M 系列）和 macOS 13+。先在 Seasun Token Hub 登录一次。会话仍有效时，退出 Hub 后也可继续自动刷新额度。
 
-先推送 `main`，等 GitHub Actions 的无签名构建变绿；失败就在那里修。通过后再在本机签名，上传到 [GitHub Release](https://github.com/Tupig/TokenStatMenu/releases)。安装、更新和卸载只走 Homebrew，配方消费该 Release，不把 DMG 或 CI 产物拖进「应用程序」。
-
-```bash
-brew install Tupig/tokenstatmenu/tokenstatmenu
-brew update && brew upgrade Tupig/tokenstatmenu/tokenstatmenu
-brew uninstall Tupig/tokenstatmenu/tokenstatmenu
-tokenstatmenu
-```
-
-更新前先从面板退出旧实例。`brew upgrade` 不替换仍在运行的进程，也不清除个人偏好。1.1.8 起只支持 Apple Silicon。公开包是 ad hoc 签名，不是 Developer ID 或公证。
+从 [GitHub Releases](https://github.com/Tupig/TokenStatMenu/releases) 下载适用的 App ZIP，在替换前核对该发布的 `SHA256SUMS` 和签名说明。升级前从菜单退出旧 App，再替换安装副本。设置页的「检查更新」会打开发布列表；当前开发版需手动下载。安装、回退及签名要求见[安装与使用](docs/wiki/安装与使用.md)。
 
 ## 小组件
 
 只提供 **small** 尺寸。支持的系统上，在小组件图库中搜索 TokenStatMenu 并添加；桌面小组件需要 macOS 14+。文字统一为 10pt，月度只显示已用数值或明确状态，没有月度进度条。
 
 > [!IMPORTANT]
-> 小组件读写依赖 App Group 授权。本机 Apple Development 签名候选已验证；公开 DMG 和 Homebrew 的 ad hoc 签名不能保证获得该权限。包内含扩展不等于小组件能够读取数据。菜单栏与面板不受这项限制影响；分发签名问题见 [#88](https://github.com/Tupig/TokenStatMenu/issues/88)。
+> 小组件读写依赖 App Group 授权。本机 Apple Development 签名候选已验证；其他 Mac 上的发行包需匹配的签名授权。包内含扩展不等于小组件能够读取数据。菜单栏与面板不受这项限制影响；分发签名问题见 [#88](https://github.com/Tupig/TokenStatMenu/issues/88)。
 
 ## 编译
 
@@ -86,7 +77,7 @@ python3 -B script/check_public_content.py
 git diff --check
 ```
 
-测试使用合成数据。像素快照受 macOS 和渲染环境影响；CI 排除部分图像测试，本机仍需运行完整测试。CI 变绿只说明未签名构建通过。安装和升级用 Homebrew 验收，不能只看 CI。[测试指南](docs/wiki/测试指南.md)列有检查方法。
+测试使用合成数据。像素快照受 macOS 和渲染环境影响；CI 排除部分图像测试，本机仍需运行完整测试。CI 变绿只说明未签名构建通过。安装和升级还要验证公开包和实际运行路径。[测试指南](docs/wiki/测试指南.md)列有检查方法。
 
 ## 项目结构
 
@@ -145,25 +136,16 @@ The menu bar, panel and widget hide the five-hour item when it has no current va
 
 ## Install, Update, Uninstall
 
-Requires macOS 13+, Homebrew and full Xcode 15+. Start and sign in to Seasun Token Hub first. Direct quota reads do not need Accessibility permission.
+Requires Apple Silicon and macOS 13+. Sign in to Seasun Token Hub once. Background quota refreshes can continue after Hub quits while the session remains valid.
 
-Push `main` and wait until the unsigned GitHub Actions build is green; fix failures there. Then sign locally and upload to the [GitHub Release](https://github.com/Tupig/TokenStatMenu/releases). Install, update and uninstall only through Homebrew. The formula consumes that Release; do not install a DMG or the CI product.
-
-```bash
-brew install Tupig/tokenstatmenu/tokenstatmenu
-brew update && brew upgrade Tupig/tokenstatmenu/tokenstatmenu
-brew uninstall Tupig/tokenstatmenu/tokenstatmenu
-tokenstatmenu
-```
-
-Quit the running App before upgrading. `brew upgrade` does not replace a running process or clear preferences. Version 1.1.8 onward is Apple Silicon only. Public builds are ad hoc signed, not Developer ID signed or notarized.
+Download the App ZIP from [GitHub Releases](https://github.com/Tupig/TokenStatMenu/releases) and verify the release's `SHA256SUMS` and signing notes before replacing the installed copy. Quit the App from its menu before upgrading. Check for Updates in Settings opens the release list. Development releases use a manual download. See [Installation](docs/wiki/安装与使用.md#installation-and-usage-english) for installation, rollback and signing details.
 
 ## Widget
 
 Only **small** is supported. Add TokenStatMenu from the widget gallery on supported systems; desktop widgets require macOS 14+. Text uses 10pt throughout. Monthly usage shows its value or explicit state, without a progress bar.
 
 > [!IMPORTANT]
-> Widget sharing needs App Group authorization. The local Apple Development-signed candidate has been tested; public DMG and Homebrew ad hoc signatures cannot guarantee that authorization. An embedded extension does not establish working data access. The menu bar and panel remain usable. See [#88](https://github.com/Tupig/TokenStatMenu/issues/88).
+> Widget sharing needs App Group authorization. The local Apple Development-signed candidate has been tested; other Macs need matching signing authorization. An embedded extension does not establish working data access. The menu bar and panel remain usable. See [#88](https://github.com/Tupig/TokenStatMenu/issues/88).
 
 ## Building
 
@@ -192,7 +174,7 @@ python3 -B script/check_public_content.py
 git diff --check
 ```
 
-Tests use synthetic data. Pixel snapshots depend on the rendering environment; CI skips some image tests, so run the full suite locally. A green CI run only proves the unsigned build. Install and upgrade checks use Homebrew. See the [Testing guide](docs/wiki/测试指南.md#testing-guide-english).
+Tests use synthetic data. Pixel snapshots depend on the rendering environment; CI skips some image tests, so run the full suite locally. A green CI run only proves the unsigned build. Check installation and upgrade using the public package and the running bundle path. See the [Testing guide](docs/wiki/测试指南.md#testing-guide-english).
 
 ## Project Layout
 

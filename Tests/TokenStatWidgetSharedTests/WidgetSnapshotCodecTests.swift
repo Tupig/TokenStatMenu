@@ -14,6 +14,46 @@ final class WidgetSnapshotCodecTests: XCTestCase {
 
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testEncodeRejectsNonFiniteAndOversizedFieldsBeforeWriting() {
+        let badWindows: [Double] = [.nan, .infinity, -.infinity, -0.1, 100.1]
+        for value in badWindows {
+            let snapshot = WidgetQuotaSnapshot(writtenAt: now, observedAt: nil, validUntil: nil,
+                hubSource: .none, hubState: .unavailable,
+                fiveHour: .init(remainingPercent: value, resetsAt: nil),
+                sevenDay: nil, monthly: nil, local: nil)
+            XCTAssertThrowsError(try WidgetSnapshotCodec.encode(snapshot), "remainingPercent=\(value)")
+        }
+        let invalidAmounts = [Double.nan, .infinity, -1]
+        for amount in invalidAmounts {
+            let snapshot = WidgetQuotaSnapshot(writtenAt: now, observedAt: nil, validUntil: nil,
+                hubSource: .none, hubState: .unavailable,
+                fiveHour: .init(remainingPercent: 50, resetsAt: nil, usedAmount: amount),
+                sevenDay: nil, monthly: nil, local: nil)
+            XCTAssertThrowsError(try WidgetSnapshotCodec.encode(snapshot))
+        }
+        let longSymbol = WidgetQuotaSnapshot(writtenAt: now, observedAt: nil, validUntil: nil,
+            hubSource: .none, hubState: .unavailable,
+            fiveHour: .init(remainingPercent: 50, resetsAt: nil, sourceSymbol: "ABCDE"),
+            sevenDay: nil, monthly: nil, local: nil)
+        XCTAssertThrowsError(try WidgetSnapshotCodec.encode(longSymbol))
+    }
+
+    func testEncodeRejectsInvalidDatesAndNegativeLocalCounters() {
+        let dates = [Date(timeIntervalSince1970: -1), Date(timeIntervalSince1970: 253_402_300_800)]
+        for date in dates {
+            let snapshot = WidgetQuotaSnapshot(writtenAt: date, observedAt: nil, validUntil: nil,
+                hubSource: .none, hubState: .unavailable,
+                fiveHour: nil, sevenDay: nil, monthly: nil, local: nil)
+            XCTAssertThrowsError(try WidgetSnapshotCodec.encode(snapshot))
+        }
+        let local = WidgetQuotaSnapshot.Local(inputTokens: -1, outputTokens: 0, totalTokens: 0,
+            knownThreads: 0, unknownThreads: 0, isLimited: false)
+        let snapshot = WidgetQuotaSnapshot(writtenAt: now, observedAt: nil, validUntil: nil,
+            hubSource: .none, hubState: .unavailable, fiveHour: nil, sevenDay: nil,
+            monthly: nil, local: local)
+        XCTAssertThrowsError(try WidgetSnapshotCodec.encode(snapshot))
+    }
+
     // MARK: - Round trips
 
     func testVoucherProjectionAndScheduledExpiryBoundaries() {

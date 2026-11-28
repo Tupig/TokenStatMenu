@@ -69,12 +69,10 @@ enum TokenHubDecimalFormatter {
         let rawSnapshot = presentation.snapshot
         GroupBox {
             VStack(alignment: .leading, spacing: 7) {
-                Text(directSource
-                    ? "只读后台额度；仅向 Hub 既有来源交换会话，短期令牌仅存内存。与本机 Token 统计和费用分开。"
-                    : "仅读取 Token Hub 界面显示；账号、组织与币种来源待确认。与本机 Token 统计、企业 API 配额和费用分开。")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
-                Text(directSource ? "本次后台读取时间已记录。" : "Token Hub 后台更新时间未提供。")
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                if !directSource {
+                    Text("来自 Token Hub 界面。后台更新时间、账号、组织与币种来源待确认。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let snapshot = rawSnapshot {
                     if presentation.fiveHourCurrent != nil || presentation.states[.fiveHour] != nil {
                         quotaFieldRow("5 小时", field: .fiveHour, raw: snapshot.fiveHour,
@@ -85,9 +83,9 @@ enum TokenHubDecimalFormatter {
                     monthlyFieldRow(snapshot.monthly)
                     voucherRow(presentation.snapshotFresh ? snapshot.resetVoucherCount : nil)
                     Text("\(directSource ? "后台读取" : "界面读取")于 \(snapshot.observedAt.formatted(.dateTime.hour().minute()))；快照有效期 \(Int(max(120, refreshSeconds * 2))) 秒")
-                        .font(.system(size: 9)).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text(emptyStateText).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(emptyStateText).font(.callout).foregroundStyle(.secondary)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading)
         } label: { Label(directSource ? "Token Hub 企业额度" : "Token Hub 界面额度快照", systemImage: "window.ceiling") }
@@ -123,7 +121,7 @@ enum TokenHubDecimalFormatter {
                     .fontWeight(.semibold).monospacedDigit().foregroundStyle(.secondary)
             }
         }
-        .font(.system(size: 10))
+        .font(.callout)
     }
 
     private func monthlyStateRow(_ monthly: TokenHubMonthlyUsage, status: String) -> some View {
@@ -133,7 +131,7 @@ enum TokenHubDecimalFormatter {
             Text("\(status) \(formattedAmount(monthly.sourceSymbol, monthly.usedAmount, fixed: true))")
                 .font(.system(size: 14, weight: .semibold)).monospacedDigit()
         }
-        .font(.system(size: 10))
+        .font(.callout)
     }
 
     private func quotaFieldRow(_ title: String, field: TokenHubQuotaField,
@@ -175,7 +173,7 @@ enum TokenHubDecimalFormatter {
                 Text(Self.resetLabel(resetAt?.formatted(.dateTime.month(.twoDigits).day(.twoDigits)
                     .hour().minute()) ?? "未知")).foregroundStyle(.secondary)
             }
-        }.font(.system(size: 10))
+        }.font(.callout)
     }
     private func voucherRow(_ count: Int?) -> some View {
         HStack(spacing: 6) {
@@ -185,7 +183,7 @@ enum TokenHubDecimalFormatter {
                 .fontWeight(.semibold).monospacedDigit()
                 .foregroundStyle(count == nil ? Color.secondary : Color.primary)
         }
-        .font(.system(size: 10))
+        .font(.callout)
     }
     private func unknownWindowRow(_ title: String) -> some View {
         HStack {
@@ -193,7 +191,7 @@ enum TokenHubDecimalFormatter {
             Spacer(minLength: 0)
             Text("未知").foregroundStyle(.secondary)
         }
-        .font(.system(size: 10))
+        .font(.callout)
     }
     private func row(_ title: String, _ usedPercent: Decimal, _ used: Decimal, _ limit: Decimal,
                      _ symbol: String, _ reset: String,
@@ -228,7 +226,7 @@ enum TokenHubDecimalFormatter {
                 Spacer(minLength: 0)
                 Text(Self.resetLabel(reset)).foregroundStyle(.secondary)
             }
-        }.font(.system(size: 10))
+        }.font(.callout)
     }
     private func historyRow(_ title: String, _ window: TokenHubWindowQuota, stale: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -249,7 +247,7 @@ enum TokenHubDecimalFormatter {
                 Spacer(minLength: 0)
                 Text(Self.resetLabel(window.resetDisplay)).foregroundStyle(.secondary)
             }
-        }.font(.system(size: 10))
+        }.font(.callout)
     }
     private func barColor(for usedPercent: Decimal) -> Color {
         guard directSource else { return PanelPalette.blue }

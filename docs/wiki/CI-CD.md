@@ -56,7 +56,7 @@
 1. 提交并推送 `main`。Actions 用 `CODE_SIGNING_ALLOWED=NO` 构建 `TokenStatMenu` scheme；正式小组件嵌在这个 App 里。失败就在这里修，修完再推，直到这条工作流变绿。
 2. CI 通过后，在本机对同一个已提交的干净源码做签名构建。证书和 profile 只留在本机。
 3. 把本机签名产物上传到 GitHub Release。只有本地文件或草稿不算发布完成。
-4. 更新 Homebrew 配方，使它消费这个 Release。本机安装、更新、卸载只走 `brew install`、`brew upgrade`、`brew uninstall`。不把 DMG 拖进「应用程序」，也不把 CI 的未签名产物当安装包。
+4. 从公开链接重新下载资产并校验，再用已验证的 App 包做本机更新。
 
 1.1.5 已淘汰，不再安装。
 
@@ -90,7 +90,7 @@ python3 -B script/verify_public_release.py --tag "$TAG" --commit "$COMMIT" \
   --directory <全新的本机验收目录>
 ```
 
-该操作不使用 GitHub 登录或代理凭据，只读核验公开 tag、正式 Release 与五件套；原生 DMG 校验及 ZIP/DMG App 内容一致通过后才提升 `assets/`。它不安装或启动 App。安装和升级验收用 Homebrew，不用 CI 产物。
+该操作不使用 GitHub 登录或代理凭据，只读核验公开 tag、正式 Release 与五件套；原生 DMG 校验及 ZIP/DMG App 内容一致通过后才提升 `assets/`。它不安装或启动 App。安装和升级验收使用通过校验的发布 App。
 
 ## 仅本机签名与发布
 
@@ -99,12 +99,6 @@ python3 -B script/verify_public_release.py --tag "$TAG" --commit "$COMMIT" \
 需要真实签名的合成发行夹具也仅在本机执行；CI 明确跳过该组，继续执行 mock 授权、匿名下载、镜像与构建入口合同检查。云端通过不能替代该组本机结果。
 
 `--developer-id` 必须显式提供身份及两个匹配的分发 profile；缺失、过期或授权不符即失败，不自动查找凭据、不回退 ad hoc、不安装启动、不公证或自动发布。历史公开包仍是 ad hoc，新增入口不代表真实 Developer ID、公证或双渠道 Widget 验收已经通过，见 [#88](https://github.com/Tupig/TokenStatMenu/issues/88)。
-
-## Homebrew 跟进
-
-[Tap](https://github.com/Tupig/homebrew-tokenstatmenu) 在 Release 公开后再改配方，指向该 Release 的源码包。不在云端签名或重签。未有合格正式资产前不生成虚假的版本或 SHA。CI 变绿只说明未签名构建和测试通过，不等于 Homebrew 已经装上新版本。
-
-Tap 的自动检查、测试与写入分开。配方更新后用户仍需 `brew update` 和 `brew upgrade`；要实测已有安装升级，不能只看自动 check 的“无变化”。
 
 ## 文档和 Wiki
 
@@ -170,7 +164,7 @@ Use only this path. GitHub Actions does not sign, package or upload a Release.
 1. Commit and push `main`. Actions builds the `TokenStatMenu` scheme with `CODE_SIGNING_ALLOWED=NO`; the shipping widget is embedded in that App. Fix failures there and push again until the workflow is green.
 2. After CI passes, sign that same clean commit on the local machine. Certificates and profiles stay local.
 3. Upload the locally signed assets to the GitHub Release. A local directory or draft alone is not a completed release.
-4. Update the Homebrew formula to consume that Release. Install, upgrade and uninstall only with `brew install`, `brew upgrade` and `brew uninstall`. Do not drag a DMG into Applications, and do not install the unsigned CI product.
+4. Download and verify the public assets, then use the verified App package for local upgrade testing.
 
 Version 1.1.5 is retired and must not be installed.
 
@@ -204,7 +198,7 @@ python3 -B script/verify_public_release.py --tag "$TAG" --commit "$COMMIT" \
   --directory <new-local-acceptance-directory>
 ```
 
-It uses no GitHub login or proxy credentials, checks the public tag, stable Release and all five assets read-only, and promotes `assets/` only after native DMG validation and identical ZIP/DMG App payloads. It does not install or launch the App. Install and upgrade checks use Homebrew, not the CI product.
+It uses no GitHub login or proxy credentials, checks the public tag, stable Release and all five assets read-only, and promotes `assets/` only after native DMG validation and identical ZIP/DMG App payloads. It does not install or launch the App. Install and upgrade checks use the verified release App.
 
 ## Local-only Signing and Publication
 
@@ -213,12 +207,6 @@ Signing and signed-product builds run only on the local machine. Cloud CI runs u
 Synthetic release fixtures that perform real signing are local-only too. CI explicitly skips that group while retaining mocked authorization, anonymous download, image and build-entrypoint contracts. Cloud success cannot substitute for the local native-fixture results.
 
 `--developer-id` requires an explicit identity and two matching distribution profiles. Missing, expired or mismatched authorization fails without credential discovery, ad hoc fallback, installation, launch, notarization or automatic publication. Historical public packages remain ad hoc signed. The new entry point does not establish successful Developer ID signing, notarization or dual-channel Widget acceptance; see [#88](https://github.com/Tupig/TokenStatMenu/issues/88).
-
-## Homebrew Follow-up
-
-Update the [Tap](https://github.com/Tupig/homebrew-tokenstatmenu) only after the Release is public, pointing the formula at that Release source archive. Do not sign or re-sign in the cloud. Do not invent a version or digest before qualified assets exist. A green CI run only means the unsigned build and tests passed; it does not mean Homebrew has installed the new version.
-
-Check, smoke testing and writes are separate. Users still run `brew update` and `brew upgrade`. Test an actual installed-version upgrade; a successful no-change check is insufficient.
 
 ## Documentation and Wiki
 

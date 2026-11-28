@@ -4,9 +4,11 @@ import SwiftUI
     @ObservedObject var model: AppModel
     @ValueState private var draft: SeasunPreferences
     @Environment(\.openURL) private var openURL
+    private let scrolls: Bool
 
-    init(model: AppModel) {
+    init(model: AppModel, scrolls: Bool = true) {
         self.model = model
+        self.scrolls = scrolls
         _draft = State(initialValue: model.preferences)
     }
 
@@ -30,102 +32,101 @@ import SwiftUI
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 14) {
-                GroupBox("Seasun Token Hub") {
-                    VStack(alignment: .leading, spacing: 8) {
-                Text("自动复用本机已登录 Hub 的现有会话，只读获取企业额度，无需填写接口或密钥。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("企业后台额度、本地 Codex 记录和可选界面快照分开标明来源；本地记录与界面快照不能代替后台额度。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text(sourceStatusText)
-                    .font(.caption)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityIdentifier("seasun-source-status")
-                    .accessibilityLabel(sourceStatusText)
-                if let lastRead = model.lastSuccessfulTokenHubReadAt {
-                    Text("最近成功读取 \(lastRead.formatted(date: .abbreviated, time: .standard))")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                    }
-                }
-                .accessibilityLabel("Seasun Token Hub")
-
-                HStack(spacing: 10) {
-                    Text(Self.versionText())
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("app-version")
-                    Button("检查更新…") {
-                        AppUpdateSource.openProjectReleases(using: openURL.callAsFunction)
-                    }
-                    .buttonStyle(.link)
-                    .accessibilityIdentifier("check-for-updates")
-                    .accessibilityLabel("检查更新")
-                    .accessibilityHint("打开官方发布页面")
-                }
-
-                GroupBox("可选偏好") {
-                    VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("刷新秒数（15–3600）")
-                    Spacer()
-                    TextField("60", value: $draft.refreshSeconds, format: .number)
-                        .frame(width: 88)
-                        .multilineTextAlignment(.trailing)
-                        .labelsHidden()
-                        .accessibilityIdentifier("refresh-seconds")
-                        .accessibilityLabel("刷新秒数")
-                }
-                Color.clear.frame(width: 0, height: 0)
-                    .accessibilityElement()
-                    .accessibilityIdentifier("refresh-seconds-value")
-                    .accessibilityLabel("当前刷新秒数 \(draft.refreshSeconds)")
-                Toggle("Token Hub 界面兼容读取（可选）", isOn: $draft.tokenHubCompatibilityReadEnabled)
-                    .accessibilityIdentifier("token-hub-compatibility-toggle")
-                    .accessibilityLabel("Token Hub 界面兼容读取（可选）")
-                Text("此开关只控制界面快照；关闭后仍自动读取企业后台。兼容读取默认启用，不会自动请求辅助功能授权。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                HStack {
-                    Button("保存偏好") {
-                        if model.savePreferences(draft) { draft = model.preferences }
-                    }.buttonStyle(.borderedProminent)
-                    Button("重新加载偏好") {
-                        model.reload()
-                        draft = model.preferences
-                    }
-                    Spacer()
-                }
-                if !model.message.isEmpty {
-                    Text(model.message).font(.caption2).foregroundStyle(.secondary)
-                }
-                    }
-                }
-
-                GroupBox("兼容读取授权") {
-                    VStack(alignment: .leading, spacing: 8) {
-                Text(model.tokenHubQuotaStatusText)
-                    .font(.caption)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityIdentifier("token-hub-quota-status")
-                    .accessibilityLabel(model.tokenHubQuotaStatusText)
-                Button("请求辅助功能访问…") {
-                    model.requestTokenHubAccessibilityAccess()
-                }
-                .disabled(model.isTestFixture || !draft.tokenHubCompatibilityReadEnabled)
-                Text("此权限仅用于读取界面快照，不用于连接企业后台。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .padding(14)
+        Group {
+            if scrolls { ScrollView(.vertical, showsIndicators: false) { settingsContent } }
+            else { settingsContent }
         }
         .textFieldStyle(.roundedBorder)
+    }
+
+    private var settingsContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            GroupBox("企业后台") {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(sourceStatusText)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityIdentifier("seasun-source-status")
+                        .accessibilityLabel(sourceStatusText)
+                    if let lastRead = model.lastSuccessfulTokenHubReadAt {
+                        Text("最近读取 \(lastRead.formatted(date: .abbreviated, time: .standard))")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.caption)
+            }
+            .accessibilityLabel("Seasun Token Hub")
+
+            GroupBox("偏好") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("刷新间隔")
+                        Spacer()
+                        TextField("60", value: $draft.refreshSeconds, format: .number)
+                            .frame(width: 58)
+                            .multilineTextAlignment(.trailing)
+                            .labelsHidden()
+                            .help("可设为 15–3600 秒")
+                            .accessibilityIdentifier("refresh-seconds")
+                            .accessibilityLabel("刷新秒数")
+                        Text("秒").foregroundStyle(.secondary)
+                    }
+                    Color.clear.frame(width: 0, height: 0)
+                        .accessibilityElement()
+                        .accessibilityIdentifier("refresh-seconds-value")
+                        .accessibilityLabel("当前刷新秒数 \(draft.refreshSeconds)")
+                    Toggle("界面兼容读取", isOn: $draft.tokenHubCompatibilityReadEnabled)
+                        .help("关闭后仍会自动读取企业后台。")
+                        .accessibilityIdentifier("token-hub-compatibility-toggle")
+                        .accessibilityLabel("Token Hub 界面兼容读取（可选）")
+                    if draft.tokenHubCompatibilityReadEnabled {
+                        if !model.tokenHubQuotaIsDirect {
+                            Text(model.tokenHubQuotaStatusText)
+                                .font(.caption).foregroundStyle(.secondary)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityIdentifier("token-hub-quota-status")
+                                .accessibilityLabel(model.tokenHubQuotaStatusText)
+                        }
+                        Button("请求辅助功能访问…") {
+                            model.requestTokenHubAccessibilityAccess()
+                        }
+                        .disabled(model.isTestFixture)
+                        .help("仅用于读取 Token Hub 界面快照。")
+                    }
+                    HStack(spacing: 8) {
+                        Button("保存偏好") {
+                            if model.savePreferences(draft) { draft = model.preferences }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("重载偏好") {
+                            model.reload()
+                            draft = model.preferences
+                        }
+                        .accessibilityLabel("重新加载偏好")
+                    }
+                    if !model.message.isEmpty {
+                        Text(model.message).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.callout)
+            }
+
+            HStack(spacing: 8) {
+                Text(Self.versionText())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("app-version")
+                Spacer()
+                Button("检查更新…") {
+                    AppUpdateSource.openProjectReleases(using: openURL.callAsFunction)
+                }
+                .buttonStyle(.link)
+                .accessibilityIdentifier("check-for-updates")
+                .accessibilityLabel("检查更新")
+                .accessibilityHint("打开官方发布页面")
+            }
+            .font(.caption)
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 12)
     }
 }

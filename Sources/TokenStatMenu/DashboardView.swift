@@ -10,50 +10,79 @@ typealias ValueState<Value> = SwiftUI.State<Value>
     @ObservedObject var model: AppModel
     @ValueState private var settings = false
     private let initialLocalHistoryExpanded: Bool
-    private let panelSize: CGSize
+    /// Tests opt into a fixed canvas; the menu-bar popover leaves this nil and follows content.
+    private let panelSize: CGSize?
     private let quitAction: @MainActor () -> Void
+    private let preferredContentSizeChanged: (@MainActor (CGSize) -> Void)?
     init(model: AppModel, settings: Bool = false, localHistoryExpanded: Bool = false,
-         panelSize: CGSize = PanelMetrics.size,
-         quitAction: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }) {
+         panelSize: CGSize? = nil,
+         quitAction: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
+         preferredContentSizeChanged: (@MainActor (CGSize) -> Void)? = nil) {
         self.model = model
         _settings = State(initialValue: settings)
         initialLocalHistoryExpanded = localHistoryExpanded
         self.panelSize = panelSize
         self.quitAction = quitAction
+        self.preferredContentSizeChanged = preferredContentSizeChanged
     }
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if model.isTestFixture || model.config.dataSource == "localCodex" || !model.hasRequestData {
-                HStack(spacing: 7) {
-                    Image(systemName: model.isTestFixture ? "testtube.2" : "info.circle")
-                    Text(model.dataNotice).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
+        Group {
+            if let panelSize {
+                panelContent.frame(width: panelSize.width, height: panelSize.height, alignment: .top)
+            } else {
+                // The one production scroll container keeps overlong settings reachable after
+                // StatusBarController caps the popover to the current display's usable height.
+                ScrollView(.vertical, showsIndicators: true) {
+                    panelContent
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background {
+                            GeometryReader { geometry in
+                                let size = geometry.size
+                                Color.clear.task(id: size) {
+                                    guard !Task.isCancelled, size.width > 0, size.height > 0 else { return }
+                                    preferredContentSizeChanged?(size)
+                                }
+                            }
+                        }
                 }
-                .font(.system(size: 10))
-                .foregroundStyle(model.isTestFixture ? Color.orange : Color.secondary)
-                .padding(.horizontal, 16).padding(.bottom, 10)
+                .frame(width: PanelMetrics.size.width)
             }
-            if settings { SettingsView(model: model) }
-            else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    overviewContent
-                }
-            }
-            footer
         }
-        .frame(width: panelSize.width, height: panelSize.height)
         .background(.regularMaterial)
         .background(PanelPalette.gradient.opacity(0.09))
         .groupBoxStyle(PanelCardStyle())
         .tint(PanelPalette.blue)
     }
+
+    private var panelContent: some View {
+        VStack(spacing: 0) {
+            header
+            if !settings, model.isTestFixture || model.quotaSource == .enterprise || initialLocalHistoryExpanded {
+                HStack(spacing: 7) {
+                    Image(systemName: model.isTestFixture ? "testtube.2" : "info.circle")
+                    Text(model.dataNotice).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .font(.caption)
+                .foregroundStyle(model.isTestFixture ? Color.orange : Color.secondary)
+                .padding(.horizontal, 16).padding(.bottom, 10)
+            }
+            if settings { SettingsView(model: model, scrolls: false) }
+            else {
+                overviewContent
+            }
+            if !settings, !model.message.isEmpty { footer }
+        }
+    }
     /// 与完整渲染测试共用实际卡片样式和内边距，不在 ScrollView 外重建一份布局。
     var overviewContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             tokenHubCard
-            Text(model.userFacingStatus)
-                .font(.system(size: 10)).foregroundStyle(.secondary)
+            if model.tokenHubDirectFailure != nil {
+                Text(model.userFacingStatus)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if model.quotaSource == .localCodex {
                 // 正式界面隐藏本地历史额度，仅供显式开启的离线预览与回归测试使用。
                 if initialLocalHistoryExpanded {
@@ -87,9 +116,9 @@ typealias ValueState<Value> = SwiftUI.State<Value>
             TokenStatMark()
                 .frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 3) {
-                Text("TokenStatMenu").font(.system(size: 15, weight: .bold, design: .rounded))
-                Text(settings ? "Seasun Token Hub · 偏好设置" : "Seasun Token Hub · \(model.tokenHubQuotaIsDirect && model.freshTokenHubQuota(at: model.tokenHubNow()) != nil ? "后台额度已连接" : "后台额度等待连接")")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                Text("TokenStatMenu").font(.headline)
+                Text(settings ? "偏好设置" : "Seasun Token Hub")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             Button { settings.toggle() } label: {
@@ -100,7 +129,7 @@ typealias ValueState<Value> = SwiftUI.State<Value>
             Button { quitAction() } label: {
                 Image(systemName: "power").frame(width: HeaderActionMetrics.actionSize, height: HeaderActionMetrics.actionSize)
             }.buttonStyle(NeutralHeaderActionButtonStyle()).help("退出 TokenStatMenu").accessibilityLabel("退出")
-        }.padding(14)
+        }.padding(.horizontal, 14).padding(.vertical, 12)
     }
     private var localQuotaCard: some View {
         GroupBox {
@@ -131,8 +160,8 @@ typealias ValueState<Value> = SwiftUI.State<Value>
     private var footer: some View {
         HStack(spacing: 6) {
             Circle().fill(model.activityIsLive ? Color.green : Color.secondary.opacity(0.5)).frame(width: 5, height: 5)
-            Text(model.message.isEmpty ? model.sourceReadinessText : model.message)
-                .lineLimit(2).font(.system(size: 10)).foregroundStyle(.secondary)
+            Text(model.message)
+                .lineLimit(2).font(.caption).foregroundStyle(.secondary)
             Spacer(minLength: 0)
         }.padding(.horizontal, 16).padding(.vertical, 9)
     }

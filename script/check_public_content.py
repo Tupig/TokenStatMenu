@@ -30,10 +30,10 @@ LOCAL_ONLY_PREFIXES = (
 )
 
 SYNTHETIC_PNG_SHA256 = {
-    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testDashboardLightAndDark.dashboard-light.png": "0c8606581daf3bb9668fea3f18a0356079f15367bb3b05c25dd899a8ee95e5f4",
-    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testDashboardLightAndDark.dashboard-dark.png": "ff6251299c12d526ba46763501a88b45d8a8f85193262f15ea8d2652a6bbab93",
-    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testSettingsLightAndDark.settings-light.png": "667ecd479925eeed8f91e88359b7ceaa8b1baadc3ceb66fd00da6b80d90d42e3",
-    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testSettingsLightAndDark.settings-dark.png": "0796f962469a68f9f0d2921dbe9fd2117a7a01aabde4868105b8e98fb071d92f",
+    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testDashboardLightAndDark.dashboard-light.png": "0d008a5fd54ca3ccce3ec6ec0a5c546013027ce1cc1b3ed4cad9cb5d35557684",
+    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testDashboardLightAndDark.dashboard-dark.png": "f4c3c41108532f8caca439de680b381bcee6db6ae0df39cb455bad1dc72ad550",
+    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testSettingsLightAndDark.settings-light.png": "eef4ecd99b5df1df2a936e5393b1dc6f80020dbe4e8807acac4c1d52a7906caa",
+    "Tests/TokenStatUITests/__Snapshots__/TokenStatUISnapshotTests/testSettingsLightAndDark.settings-dark.png": "8df6728c41319e5bce05c03983b11dfd0598ecf45a8b303cf6b5a999b5eda752",
 }
 
 # Original code-native assets, independently reviewed at 1024/64/32px.

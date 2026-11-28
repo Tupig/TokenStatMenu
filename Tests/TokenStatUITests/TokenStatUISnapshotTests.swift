@@ -21,17 +21,69 @@ final class TokenStatUISnapshotTests: XCTestCase {
         assertDashboard(_appearance: .darkAqua, settings: true, name: "settings-dark")
     }
 
-    func testCompactPanelSizeMatchesPopover() {
+    func testExplicitPanelCanvasKeepsSnapshotDimensions() {
         let model = AppModel(preview: true)
         defer { model.shutdown() }
         XCTAssertEqual(PanelMetrics.size, NSSize(width: 300, height: 420))
         for settings in [false, true] {
-            let host = NSHostingView(rootView: DashboardView(model: model, settings: settings))
+            let host = NSHostingView(rootView: DashboardView(model: model, settings: settings,
+                panelSize: PanelMetrics.size))
             host.frame = NSRect(origin: .zero, size: PanelMetrics.size)
             host.layoutSubtreeIfNeeded()
             XCTAssertEqual(host.fittingSize.width, PanelMetrics.size.width, accuracy: 0.5)
             XCTAssertEqual(host.fittingSize.height, PanelMetrics.size.height, accuracy: 0.5)
         }
+    }
+
+    func testPreferredPanelHeightTracksIntrinsicContentWithinAvailableSpace() {
+        let short = PanelMetrics.preferredContentSize(intrinsic: NSSize(width: 300, height: 130),
+            availableHeight: 700)
+        let quotaDetails = PanelMetrics.preferredContentSize(intrinsic: NSSize(width: 300, height: 356),
+            availableHeight: 700)
+        let tallSettings = PanelMetrics.preferredContentSize(intrinsic: NSSize(width: 300, height: 920),
+            availableHeight: 410)
+
+        XCTAssertEqual(short.width, PanelMetrics.size.width)
+        XCTAssertEqual(short.height, 130, accuracy: 0.5)
+        XCTAssertGreaterThan(quotaDetails.height, short.height,
+            "additional quota rows must grow the preferred panel height")
+        XCTAssertEqual(tallSettings.height, 410, accuracy: 0.5,
+            "tall settings content is capped so the single production scroll view remains reachable")
+    }
+
+    func testHostedDashboardReportsGrowthAndShrinkageWithoutChangingViewport() {
+        let model = AppModel(preview: true)
+        defer { model.shutdown() }
+        let bounds = NSRect(origin: .zero, size: PanelMetrics.size)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        defer { window.close() }
+        var measured = CGSize.zero
+        let host = NSHostingView(rootView: DashboardView(model: model, preferredContentSizeChanged: {
+            measured = $0
+        }))
+        window.contentView = host
+        window.orderFront(nil)
+
+        func settleLayout() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+            host.layoutSubtreeIfNeeded()
+        }
+
+        settleLayout()
+        let overview = measured
+        XCTAssertEqual(overview.width, bounds.width, accuracy: 1)
+        XCTAssertGreaterThan(overview.height, 0)
+        XCTAssertLessThan(overview.height, bounds.height)
+
+        model.message = "合成布局提示"
+        settleLayout()
+        XCTAssertGreaterThan(measured.height, overview.height)
+        model.message = ""
+        settleLayout()
+        XCTAssertEqual(measured.height, overview.height, accuracy: 1)
     }
 
     func testVersionTextUsesBundleMetadataWithoutInventingARelease() throws {

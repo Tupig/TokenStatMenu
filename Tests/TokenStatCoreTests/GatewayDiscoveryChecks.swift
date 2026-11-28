@@ -2,6 +2,46 @@ import Foundation
 import TokenStatCore
 
 extension CoreChecks {
+    static func proxyChecks() throws {
+        // Loopback-only smoke coverage: no credentials or remote service is contacted.
+        var config = AppConfiguration(); config.port = 28765; config.endpoint = "http://127.0.0.1:28766/v1/chat/completions"
+        let server = ProxyServer(engine: MetricsEngine())
+        let ready = DispatchSemaphore(value: 0)
+        server.onStatus = { status in if status.contains("监听 127.0.0.1") { ready.signal() } }
+        server.start(config: config, apiKey: "synthetic-upstream", localKey: "local-fixture")
+        defer { server.stop() }
+        check(ready.wait(timeout: .now() + 3) == .success, "proxy binds loopback listener")
+
+        func request(_ raw: String) -> (Int, String) {
+            let sem = DispatchSemaphore(value: 0); var result = (0, "")
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:28765/v1/chat/completions")!)
+            req.httpMethod = "POST"; req.httpBody = Data(raw.utf8)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            URLSession.shared.dataTask(with: req) { data, response, _ in
+                result = ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data ?? Data(), as: UTF8.self)); sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 3); return result
+        }
+        var health = URLRequest(url: URL(string: "http://127.0.0.1:28765/health")!); health.httpMethod = "GET"
+        let healthSem = DispatchSemaphore(value: 0); var healthCode = 0
+        URLSession.shared.dataTask(with: health) { _, response, _ in healthCode = (response as? HTTPURLResponse)?.statusCode ?? 0; healthSem.signal() }.resume()
+        _ = healthSem.wait(timeout: .now() + 3)
+        check(healthCode == 200, "proxy health endpoint is available")
+        var status = URLRequest(url: URL(string: "http://127.0.0.1:28765/tokenstat/status")!); status.httpMethod = "GET"
+        status.setValue("Bearer local-fixture", forHTTPHeaderField: "Authorization")
+        let statusSem = DispatchSemaphore(value: 0); var statusCode = 0; var statusBody = ""
+        URLSession.shared.dataTask(with: status) { data, response, _ in statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0; statusBody = String(decoding: data ?? Data(), as: UTF8.self); statusSem.signal() }.resume()
+        _ = statusSem.wait(timeout: .now() + 3)
+        check(statusCode == 200 && statusBody.contains("requests"), "authenticated status returns synthetic snapshot")
+        var unauthorized = URLRequest(url: URL(string: "http://127.0.0.1:28765/tokenstat/status")!); unauthorized.httpMethod = "GET"
+        let unauthorizedSem = DispatchSemaphore(value: 0); var unauthorizedCode = 0
+        URLSession.shared.dataTask(with: unauthorized) { _, response, _ in unauthorizedCode = (response as? HTTPURLResponse)?.statusCode ?? 0; unauthorizedSem.signal() }.resume()
+        _ = unauthorizedSem.wait(timeout: .now() + 3)
+        check(unauthorizedCode == 401, "status rejects missing local token")
+        let malformed = request("not-json")
+        check((400...499).contains(malformed.0), "malformed request receives bounded client error")
+    }
+
     static func gatewayChecks() throws {
         let text = #"""
         model_provider = "corp"
