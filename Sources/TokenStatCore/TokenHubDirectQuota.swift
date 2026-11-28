@@ -19,6 +19,7 @@ public enum TokenHubDirectQuotaFailure: Error, Equatable, Sendable {
     case accessTokenMissing
     case responseTooLarge
     case httpStatus(Int)
+    case rateLimited(TimeInterval?)
     case transportFailed
     case malformedResponse
     case noRecognizedWindows
@@ -281,7 +282,10 @@ fileprivate struct TokenHubStoredSettings: Equatable {
 public struct TokenHubDirectQuotaHTTPResponse: Sendable {
     public let statusCode: Int
     public let data: Data
-    public init(statusCode: Int, data: Data) { self.statusCode = statusCode; self.data = data }
+    public let retryAfter: String?
+    public init(statusCode: Int, data: Data, retryAfter: String? = nil) {
+        self.statusCode = statusCode; self.data = data; self.retryAfter = retryAfter
+    }
 }
 
 /// 可注入客户端使解析测试无需联网，换取的访问令牌仅在本次刷新期间保留。
@@ -342,7 +346,8 @@ public struct TokenHubDirectQuotaClient: Sendable {
             try Self.requireUnchangedSettings(settings, home: home, now: nowProvider())
             selector = try await quotaResponse(endpoint: selectorURL, access: access)
         }
-        let selection = try Self.selectedQuotaEndpoint(selector, direct: endpoint, baseURL: settings.aiManagerBaseURL)
+        let selection = try Self.selectedQuotaEndpoint(selector, direct: endpoint,
+                                                       baseURL: settings.aiManagerBaseURL, now: nowProvider())
         let selectedEndpoint = selection.url
         var response = try await quotaResponse(endpoint: selectedEndpoint, access: access)
         if response.statusCode == 401, !refreshUsed {
@@ -357,6 +362,9 @@ public struct TokenHubDirectQuotaClient: Sendable {
             response = try await quotaResponse(endpoint: selectedEndpoint, access: access)
         }
         guard (200..<300).contains(response.statusCode) else {
+            if response.statusCode == 429 {
+                throw TokenHubDirectQuotaFailure.rateLimited(Self.retryAfterDelay(response.retryAfter, now: nowProvider()))
+            }
             throw TokenHubDirectQuotaFailure.httpStatus(response.statusCode)
         }
         guard response.data.count <= 1_048_576 else { throw TokenHubDirectQuotaFailure.responseTooLarge }
@@ -420,12 +428,15 @@ public struct TokenHubDirectQuotaClient: Sendable {
 
     private static func selectedQuotaEndpoint(_ response: TokenHubDirectQuotaHTTPResponse,
                                                direct: TokenHubDirectQuotaEndpoint,
-                                               baseURL: URL) throws -> (url: URL, isDirect: Bool) {
+                                               baseURL: URL, now: Date) throws -> (url: URL, isDirect: Bool) {
         guard (200..<300).contains(response.statusCode), response.data.count <= 1_048_576,
               let root = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
               let code = root["code"] as? NSNumber, CFGetTypeID(code) != CFBooleanGetTypeID(),
               code.stringValue == "0", let data = root["data"] as? [String: Any],
               let raw = data["is_direct"] as? NSNumber, CFGetTypeID(raw) == CFBooleanGetTypeID() else {
+            if response.statusCode == 429 {
+                throw TokenHubDirectQuotaFailure.rateLimited(Self.retryAfterDelay(response.retryAfter, now: now))
+            }
             if !(200..<300).contains(response.statusCode) {
                 throw TokenHubDirectQuotaFailure.httpStatus(response.statusCode)
             }
@@ -448,6 +459,23 @@ public struct TokenHubDirectQuotaClient: Sendable {
         do { return try await request(endpoint, access) }
         catch let error as TokenHubDirectQuotaFailure { throw error }
         catch { throw TokenHubDirectQuotaFailure.transportFailed }
+    }
+
+    static func retryAfterDelay(_ value: String?, now: Date) -> TimeInterval? {
+        guard let value, value.utf8.count <= 64 else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.utf8.allSatisfy({ (48...57).contains($0) }) {
+            guard let seconds = Int(trimmed), seconds <= 300 else { return nil }
+            return TimeInterval(seconds)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"
+        guard let date = formatter.date(from: trimmed), formatter.string(from: date) == trimmed else { return nil }
+        let delay = date.timeIntervalSince(now)
+        return delay.isFinite && delay >= 0 && delay <= 300 ? delay : nil
     }
 
     private static func callbackURL(baseURL: URL, session: TokenHubStoredSession) throws -> URL {
@@ -484,7 +512,8 @@ public struct TokenHubDirectQuotaClient: Sendable {
         guard http.url?.host?.lowercased() == url.host?.lowercased() else {
             throw TokenHubDirectQuotaFailure.endpointRejected
         }
-        return TokenHubDirectQuotaHTTPResponse(statusCode: http.statusCode, data: data)
+        return TokenHubDirectQuotaHTTPResponse(statusCode: http.statusCode, data: data,
+            retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
     }
 
     private static func liveCallbackRequest(url: URL) async throws -> String {

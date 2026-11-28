@@ -46,6 +46,7 @@ private struct DirectQuotaClock: Sendable {
 extension CoreChecks {
     static func directQuotaChecks() throws {
         try directSubscriptionSourceChecks()
+        try directRetryAfterChecks()
 #if TOKENSTAT_BP38_C01
         try bp38C01DirectQuotaChecks()
 #endif
@@ -288,6 +289,34 @@ extension CoreChecks {
 
     /// Synthetic native subscription decode and selector transport contract.
     /// These fixtures contain no live Hub account data.
+    private static func directRetryAfterChecks() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let identity = TokenHubIdentity(pid: 47816, bundleID: TokenHubTarget.bundleID,
+                                        executablePath: "/Synthetic/Rate-Limited-Hub")
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try writeDirectQuotaFixture(at: TokenHubConnectionDiscovery.defaultDatabaseURL(home: home),
+                                    now: now, sessionToken: "fixture-session")
+        let cases: [(String?, TimeInterval?)] = [
+            ("180", 180), ("Fri, 15 Jan 2027 08:02:00 GMT", 120),
+            ("Fri, 15 Jan 2027 07:59:59 GMT", nil), ("301", nil),
+            ("1.5", nil), ("1e2", nil), (String(repeating: "0", count: 65), nil), (nil, nil),
+        ]
+        for duringSelection in [true, false] {
+            for (header, expected) in cases {
+                let client = TokenHubDirectQuotaClient(request: { url, _ in
+                    if url.path.hasSuffix("/base-url"), !duringSelection {
+                        return TokenHubDirectQuotaHTTPResponse(statusCode: 200,
+                            data: json(#"{"code":0,"data":{"is_direct":true}}"#))
+                    }
+                    return TokenHubDirectQuotaHTTPResponse(statusCode: 429, data: Data(), retryAfter: header)
+                }, callbackRequest: { _ in "synthetic-access" })
+                let outcome = awaitDirectQuotaOutcome { try await client.fetch(identity: identity, now: now, home: home) }
+                check(outcome.failure == .rateLimited(expected), "both quota GET stages handle bounded Retry-After")
+            }
+        }
+    }
+
     private static func directSubscriptionSourceChecks() throws {
         let identity = TokenHubIdentity(pid: 47_100, bundleID: TokenHubTarget.bundleID,
             executablePath: "/Synthetic/Direct-Subscription-Hub")

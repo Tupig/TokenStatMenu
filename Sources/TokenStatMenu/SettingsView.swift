@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor struct SettingsView: View {
     @ObservedObject var model: AppModel
     @ValueState private var draft: SeasunPreferences
+    @Environment(\.openURL) private var openURL
 
     init(model: AppModel) {
         self.model = model
@@ -44,14 +45,28 @@ import SwiftUI
                     .accessibilityElement(children: .ignore)
                     .accessibilityIdentifier("seasun-source-status")
                     .accessibilityLabel(sourceStatusText)
+                if let lastRead = model.lastSuccessfulTokenHubReadAt {
+                    Text("最近成功读取 \(lastRead.formatted(date: .abbreviated, time: .standard))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                     }
                 }
                 .accessibilityLabel("Seasun Token Hub")
 
-                Text(Self.versionText())
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("app-version")
+                HStack(spacing: 10) {
+                    Text(Self.versionText())
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("app-version")
+                    Button("检查更新…") {
+                        AppUpdateSource.openProjectReleases(using: openURL.callAsFunction)
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityIdentifier("check-for-updates")
+                    .accessibilityLabel("检查更新")
+                    .accessibilityHint("打开官方发布页面")
+                }
 
                 GroupBox("可选偏好") {
                     VStack(alignment: .leading, spacing: 10) {

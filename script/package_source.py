@@ -31,6 +31,7 @@ PUBLIC_FILES = [
     "Sources/TokenStatMenu/AppModel.swift",
     "Sources/TokenStatMenu/DashboardView.swift",
     "Sources/TokenStatMenu/SettingsView.swift",
+    "Sources/TokenStatMenu/AppUpdateSource.swift",
     "Sources/TokenStatMenu/StatusBarController.swift",
     "Sources/TokenStatMenu/Storage.swift",
     "Sources/TokenStatMenu/TokenStatMenuApp.swift",

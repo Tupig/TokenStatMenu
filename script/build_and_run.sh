@@ -140,6 +140,10 @@ elif [ "$MODE" = "--dev-widget" ]; then
         echo "error: invalid TOKENSTAT_WIDGET_GROUP: $GROUP" >&2
         exit 2
     fi
+    if ! [[ "$TEAM" =~ ^[A-Z0-9]{10}$ ]]; then
+        echo "error: TOKENSTAT_TEAM_ID must be exactly 10 uppercase alphanumeric characters" >&2
+        exit 2
+    fi
     if ! xcodebuild -version >/dev/null 2>&1 && [ -d /Applications/Xcode.app/Contents/Developer ]; then
         export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
     fi
@@ -156,14 +160,91 @@ elif [ "$MODE" = "--dev-widget" ]; then
         exit 1
     fi
     INSTALL_DIR="${TOKENSTAT_INSTALL_DIR:-$HOME/Applications}"
-    INSTALLED_APP="$INSTALL_DIR/TokenStatMenu.app"
+    if [ -z "$INSTALL_DIR" ] || [[ "$INSTALL_DIR" == *$'\n'* ]] || [ -L "$INSTALL_DIR" ]; then
+        echo "error: TOKENSTAT_INSTALL_DIR must be a real directory path" >&2
+        exit 2
+    fi
+    python3 - "$INSTALL_DIR" "$HOME/Applications" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+applications = pathlib.Path(sys.argv[2])
+if not p.is_absolute():
+    raise SystemExit("error: install directory must be absolute")
+if ".." in p.parts:
+    raise SystemExit("error: install directory must not contain '..'")
+if p != applications and applications not in p.parents:
+    raise SystemExit("error: development installation must stay inside ~/Applications")
+cur = pathlib.Path(p.root)
+for part in p.parts[1:]:
+    cur /= part
+    if cur.is_symlink():
+        raise SystemExit("error: install directory contains symbolic-link component")
+    if cur.exists() and not cur.is_dir():
+        raise SystemExit("error: install path contains a non-directory component")
+PY
     mkdir -p "$INSTALL_DIR"
-    rm -rf "$INSTALLED_APP"
-    ditto "$BUILT_APP" "$INSTALLED_APP"
-    if ! codesign --verify --deep --strict "$INSTALLED_APP"; then
-        echo "error: signature verification failed" >&2
+    INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+    if [ -L "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "/" ] || [ "$(stat -f '%u' "$INSTALL_DIR")" != "$(id -u)" ]; then
+        echo "error: unsafe install directory" >&2
+        exit 2
+    fi
+    INSTALLED_APP="$INSTALL_DIR/TokenStatMenu.app"
+    if [ -L "$INSTALLED_APP" ] || { [ -e "$INSTALLED_APP" ] && [ ! -d "$INSTALLED_APP" ]; }; then
+        echo "error: install target must be an app directory" >&2
+        exit 2
+    fi
+    STAGE_DIR="$(mktemp -d "$INSTALL_DIR/.tokenstat-install.XXXXXX")"
+    STAGE_APP="$STAGE_DIR/TokenStatMenu.app"
+    OLD_APP="$STAGE_DIR/previous.app"
+    cleanup_install_stage() {
+        if [ -e "$OLD_APP" ]; then
+            echo "Previous installation retained in: $STAGE_DIR" >&2
+        else
+            rm -rf "$STAGE_DIR"
+        fi
+    }
+    trap cleanup_install_stage EXIT
+    trap 'exit 1' HUP INT TERM
+    verify_dev_widget_identity() {
+        local bundle="$1" expected="$2"
+        # Apple Development leaf plus the Team selected for this Xcode build.
+        local requirement="anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.12] exists and certificate leaf[subject.OU] = \"$TEAM\" and identifier \"$expected\""
+        [ -d "$bundle" ] || return 1
+        [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist")" = "$expected" ] || return 1
+        codesign --verify --deep --strict -R="$requirement" "$bundle"
+    }
+    verify_dev_widget_identity "$BUILT_APP" "com.tupig.TokenStatMenu" || { echo "error: source app identity verification failed" >&2; exit 1; }
+    verify_dev_widget_identity "$BUILT_APP/Contents/PlugIns/TokenStatMenuWidget.appex" "com.tupig.TokenStatMenu.Widget" || { echo "error: source widget identity verification failed" >&2; exit 1; }
+    ditto "$BUILT_APP" "$STAGE_APP"
+    STAGE_LINK="$(find "$STAGE_APP" -type l -print -quit)"
+    if [ -n "$STAGE_LINK" ]; then
+        echo "error: staged app contains symbolic-link path escape" >&2
         exit 1
     fi
+    verify_dev_widget_identity "$STAGE_APP" "com.tupig.TokenStatMenu" || { echo "error: staged app identity verification failed" >&2; exit 1; }
+    verify_dev_widget_identity "$STAGE_APP/Contents/PlugIns/TokenStatMenuWidget.appex" "com.tupig.TokenStatMenu.Widget" || { echo "error: staged widget identity verification failed" >&2; exit 1; }
+    /usr/bin/xattr -dr com.apple.quarantine "$STAGE_APP"
+    verify_dev_widget_identity "$STAGE_APP" "com.tupig.TokenStatMenu" || { echo "error: staged app verification after quarantine cleanup failed" >&2; exit 1; }
+    verify_dev_widget_identity "$STAGE_APP/Contents/PlugIns/TokenStatMenuWidget.appex" "com.tupig.TokenStatMenu.Widget" || { echo "error: staged widget verification after quarantine cleanup failed" >&2; exit 1; }
+    if [ -e "$INSTALLED_APP" ]; then
+        mv "$INSTALLED_APP" "$OLD_APP"
+    fi
+    if ! mv "$STAGE_APP" "$INSTALLED_APP"; then
+        [ -e "$OLD_APP" ] && mv "$OLD_APP" "$INSTALLED_APP" || true
+        echo "error: failed to promote staged app" >&2
+        exit 1
+    fi
+    if ! verify_dev_widget_identity "$INSTALLED_APP" "com.tupig.TokenStatMenu" || ! verify_dev_widget_identity "$INSTALLED_APP/Contents/PlugIns/TokenStatMenuWidget.appex" "com.tupig.TokenStatMenu.Widget"; then
+        FAILED_APP="$STAGE_DIR/failed-installed.app"
+        mv "$INSTALLED_APP" "$FAILED_APP" || { echo "error: failed installed copy cannot be quarantined" >&2; exit 1; }
+        if [ -e "$OLD_APP" ] && ! mv "$OLD_APP" "$INSTALLED_APP"; then
+            echo "error: previous app could not be restored; staged evidence retained" >&2
+            exit 1
+        fi
+        echo "error: installed app verification failed" >&2
+        exit 1
+    fi
+    rm -rf "$OLD_APP"
     # Replace the cached extension and timeline with this build.
     killall TokenStatMenu 2>/dev/null || true
     killall TokenStatMenuWidget 2>/dev/null || true

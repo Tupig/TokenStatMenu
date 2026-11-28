@@ -25,6 +25,16 @@
 
 “重置券”仅允许原有的“券/劵”图像歧义，并同时核对产品的精确 `Text("重置券")`。这些候选不能证明每个中文字形正确，也不能替代原生辅助功能或真实系统 Widget、共享容器、权限与双渠道安装验收；测试不采集用户桌面或真实数据。性能应以包含该改动的已提交 CI 日志比较，不能把此前 CI 或本机耗时当作云端收益。
 
+## 额度兼容性与社区参考
+
+发布前核对 TokenHub stable 客户端的版本，以及当前支持的额度来源、窗口语义和重置字段。使用合成响应重跑直连和路由来源的回归，检查 TokenHub 未运行、退出后持续刷新、会话过期以及接口响应结构变化。记录取证日期、上游版本、验收结果和待验证的场景。
+
+维护时继续参考 CodexBar、Quotio 等开源项目的来源选择、刷新和错误恢复设计。采纳前记录上游提交或版本、解决的具体问题和本项目的回归依据。社区实现不能作为 TokenHub 服务的接口契约，也无需成为应用的运行依赖。
+
+可参考 [CodexBar 来源策略](https://github.com/steipete/CodexBar/blob/a26ca57b518667a659d69524c473af2735069612/Sources/CodexBarCore/Providers/ProviderFetchPlan.swift) 和 [Quotio 后台刷新](https://github.com/nguyenphutrong/quotio/blob/3b797f023744ea6bd77127be34c22e7ab00b36b6/apps/cli/docs/local-http-api.md)。
+
+设置页版本号旁的「检查更新」打开项目的 GitHub Releases。正式启用应用内安装前，要验证两份 Developer ID 签名构建的跨版本更新、主 App 与小组件身份、更新归档签名和发布清单签名。对发布清单或归档做篡改的负例必须拒绝安装。详见 [Sparkle 发布文档](https://sparkle-project.org/documentation/publishing/)。
+
 ## 1.1.8 发布约定
 
 只支持 Apple Silicon（M 系列）。App 和扩展均为 arm64，Bundle 版本/build 同步。文件名使用仓库名，不重复版本和架构：
@@ -128,6 +138,16 @@ Normal jobs are read-only. Actions use full commit pins; SwiftPM uses `--force-r
 Chinese labels first use genuine whole-image top-10 candidates. Only while required labels remain missing does the test run language-corrected OCR on actual Chinese line regions at original and half sizes, stopping once all labels are present. State-specific required labels (including “未知” where applicable) are stop conditions only: they are not passed to Vision, injected as expected words, used to replace typos or fabricated as results. Rescue errors propagate immediately; missing evidence still fails assertions. A dedicated test covers no rescue needed, stopping after completion, exhaustion with missing evidence and error propagation.
 
 The voucher label retains only the existing “券/劵” image ambiguity allowance, coupled with the product's exact `Text("重置券")`. Candidates do not establish correctness of every glyph or replace native accessibility, real system Widget, shared-container, permission or dual-channel installation acceptance. Tests capture neither the user's desktop nor real data. Compare performance using committed CI logs that include this change; earlier CI runs and local timings are not evidence of cloud speedup.
+
+## Quota Compatibility and Open-source References
+
+Before releasing, verify the stable TokenHub client version and the supported quota sources, window semantics, and reset fields. Test direct and routed sources with synthetic responses. Cover an absent or terminated Hub process, an expired session, and response schema changes. Record the evidence date, upstream version, test results, and scenarios that still need validation.
+
+Use open-source projects such as CodexBar and Quotio as references for source selection, scheduling, and error recovery. Record the upstream revision, the issue it solves, and how this project verifies the adaptation. Community code does not establish the TokenHub service contract.
+
+See [CodexBar source strategies](https://github.com/steipete/CodexBar/blob/a26ca57b518667a659d69524c473af2735069612/Sources/CodexBarCore/Providers/ProviderFetchPlan.swift) and [Quotio background refresh](https://github.com/nguyenphutrong/quotio/blob/3b797f023744ea6bd77127be34c22e7ab00b36b6/apps/cli/docs/local-http-api.md).
+
+Check for Updates next to the version in Settings opens the project's GitHub Releases. Before enabling in-app installation, verify an actual upgrade between two Developer ID signed builds, the identities of the app and widget, and both the archive and feed signatures. A tampered feed or archive must be rejected. See [Sparkle's publishing guide](https://sparkle-project.org/documentation/publishing/).
 
 ## Version 1.1.8 Contract
 

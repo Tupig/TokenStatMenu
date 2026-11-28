@@ -486,5 +486,119 @@ class LocalDeveloperIDChecks(unittest.TestCase):
                     self.assertEqual(fixture.calls(), [])
                     self.assertEqual(fixture.snapshot(), before)
 
+
+class InstallQuarantineContractChecks(unittest.TestCase):
+    """Exercise the development installer in a disposable directory."""
+
+    def run_fixture(self, failure=None, with_quarantine=True):
+        temporary = tempfile.TemporaryDirectory(prefix="tokenstat-install-test-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        scripts = root / "script"
+        scripts.mkdir()
+        entry = scripts / "build_and_run.sh"
+        entry.write_bytes((PROJECT / "script/build_and_run.sh").read_bytes())
+        if failure == "xattr":
+            entry.write_text(entry.read_text().replace(
+                "/usr/bin/xattr -dr", "/usr/bin/false -dr", 1))
+        tools = root / "tools"
+        tools.mkdir()
+        home = root / "home"
+        live = home / "Applications/TokenStatMenu.app"
+        live.mkdir(parents=True)
+        (live / "old-marker").write_bytes(b"previous installed app")
+        built = root / ".build/xcode-dev/Build/Products/Release/TokenStatMenu.app"
+        for bundle, identifier in [
+            (built, "com.tupig.TokenStatMenu"),
+            (built / "Contents/PlugIns/TokenStatMenuWidget.appex", "com.tupig.TokenStatMenu.Widget"),
+        ]:
+            contents = bundle / "Contents"
+            contents.mkdir(parents=True, exist_ok=True)
+            (contents / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": identifier, "CFBundleVersion": "2",
+                "CFBundleShortVersionString": "1.0.0",
+            }))
+        source = built / "Contents/payload"
+        source.write_bytes(b"new app")
+        attrs = {"com.example.tokenstat.test": "keep"}
+        if with_quarantine:
+            attrs["com.apple.quarantine"] = "synthetic"
+        for name, value in attrs.items():
+            subprocess.run(["/usr/bin/xattr", "-w", name, value, str(source)], check=True)
+        if failure == "symlink":
+            (built / "Contents/link").symlink_to(live / "old-marker")
+        if failure == "install-link":
+            target = home / "Applications"
+            moved = home / "redirect-target"
+            target.rename(moved)
+            target.symlink_to(moved, target_is_directory=True)
+        log = root / "actions"
+        scripts_by_tool = {
+            "uname": "echo arm64",
+            "xcodebuild": "exit 0",
+            "codesign": r'''
+bundle="${!#}"
+printf 'verify %s\n' "$bundle" >> "$FIXTURE_LOG"
+[ "$1" = --verify ] && [ "$2" = --deep ] && [ "$3" = --strict ] || exit 1
+[[ "$4" == *'leaf[field.1.2.840.113635.100.6.1.12] exists'* &&
+   "$4" == *'leaf[subject.OU] = "AB12CD34EF"'* ]] || exit 1
+if [ "$FIXTURE_FAILURE" = source ] && [[ "$bundle" == */Build/* ]]; then exit 1; fi
+if [ "$FIXTURE_FAILURE" = installed ] && [ "$bundle" = "$FIXTURE_LIVE" ]; then exit 1; fi
+exit 0
+''',
+            "mv": r'''
+if [ "$FIXTURE_FAILURE" = promotion ] && [[ "$1" == */.tokenstat-install.*/TokenStatMenu.app ]] &&
+   [ "$2" = "$FIXTURE_LIVE" ]; then exit 1; fi
+exec /bin/mv "$@"
+''',
+            "open": r'''printf 'open\n' >> "$FIXTURE_LOG"''',
+            "killall": r'''printf 'killall\n' >> "$FIXTURE_LOG"''',
+        }
+        for name, body in scripts_by_tool.items():
+            path = tools / name
+            path.write_text("#!/bin/bash\n" + body + "\n")
+            path.chmod(0o755)
+        (tools / "python3").symlink_to(sys.executable)
+        environment = {
+            "PATH": str(tools) + ":/usr/bin:/bin",
+            "HOME": str(home), "LC_ALL": "C", "TOKENSTAT_TEAM_ID": "AB12CD34EF",
+            "TOKENSTAT_SKIP_BUILD_BUMP": "1",
+            "FIXTURE_LOG": str(log), "FIXTURE_LIVE": str(live),
+            "FIXTURE_FAILURE": failure or "",
+        }
+        result = subprocess.run(
+            ["/bin/bash", str(entry), "--dev-widget"], cwd=root, env=environment,
+            text=True, capture_output=True, timeout=15, check=False,
+        )
+        actions = log.read_text().splitlines() if log.exists() else []
+        return result, live, source, actions
+
+    def attribute(self, name, path):
+        return subprocess.run(["/usr/bin/xattr", "-p", name, str(path)],
+                              capture_output=True, text=True, check=False)
+
+    def test_valid_stage_cleans_only_its_quarantine_attribute(self):
+        for with_quarantine in (True, False):
+            with self.subTest(with_quarantine=with_quarantine):
+                result, live, source, actions = self.run_fixture(with_quarantine=with_quarantine)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                installed = live / "Contents/payload"
+                self.assertEqual(installed.read_bytes(), b"new app")
+                self.assertNotEqual(self.attribute("com.apple.quarantine", installed).returncode, 0)
+                self.assertEqual(self.attribute("com.example.tokenstat.test", installed).stdout.strip(), "keep")
+                self.assertEqual(self.attribute("com.apple.quarantine", source).returncode == 0, with_quarantine)
+                self.assertEqual(actions[-1], "open")
+
+    def test_failures_leave_original_app_and_do_not_launch(self):
+        for failure in ("source", "installed", "symlink", "install-link", "xattr", "promotion"):
+            with self.subTest(failure=failure):
+                result, live, source, actions = self.run_fixture(failure=failure)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((live / "old-marker").read_bytes(), b"previous installed app")
+                self.assertEqual(self.attribute("com.apple.quarantine", source).stdout.strip(), "synthetic")
+                self.assertNotIn("open", actions)
+                self.assertNotIn("killall", actions)
+
+
 if __name__ == "__main__":
     unittest.main()

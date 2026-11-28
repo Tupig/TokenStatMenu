@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreFoundation
+import Network
 #if SWIFT_PACKAGE
 @preconcurrency import TokenStatCore
 import TokenStatWidgetShared
@@ -447,6 +448,7 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
     }
     @Published private(set) var tokenHubQuotaFailure: TokenHubQuotaFailure?
     @Published private(set) var tokenHubDirectFailure: TokenHubDirectQuotaFailure?
+    @Published private(set) var lastSuccessfulTokenHubReadAt: Date?
     private(set) var tokenHubQuotaIsDirect = false
     var tokenHubAutomaticReadingEnabled: Bool {
         get { preferences.tokenHubCompatibilityReadEnabled }
@@ -470,7 +472,12 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
     private var tokenHubRefreshTicket: UInt64 = 0
     private var tokenHubScanInFlight = false
     private var tokenHubDirectScanInFlight = false
+    private var tokenHubDirectRetryAttempt = 0
+    private var tokenHubDirectCooldownUntil: TimeInterval = 0
+    private var tokenHubRefreshSignalPending = false
     private var tokenHubWorkspaceObservers: [NSObjectProtocol] = []
+    private var tokenHubNetworkMonitor: NWPathMonitor?
+    private var tokenHubNetworkAvailable: Bool?
     private var lastTokenHubPermissionCheck = Date.distantPast
     private var cachedTokenHubPermission = false
     private let localScanning: LocalCodexScanDependencies
@@ -567,8 +574,8 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         timer?.invalidate(); timer = nil; cancelLocalScanSchedule()
         tokenHubGeneration &+= 1
         cancelTokenHubSchedule()
-        for observer in tokenHubWorkspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        tokenHubWorkspaceObservers.removeAll()
+        stopTokenHubRecoveryObservers()
+        resetTokenHubRefreshState()
         tokenHubQuotaSnapshot = nil; tokenHubQuotaStatus = .disabled; tokenHubQuotaFailure = nil
         tokenHubDirectFailure = nil; tokenHubQuotaIsDirect = false; tokenHubDirectScanInFlight = false
     }
@@ -1087,8 +1094,10 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         case .exchangeFailed, .redirectMissing, .accessTokenMissing: "Token Hub 登录态交换失败"
         case .endpointRejected: "Token Hub 地址不在受信范围"
         case .httpStatus(let status) where status == 401 || status == 403: "Token Hub 会话未获授权"
+        case .httpStatus(let status) where status == 404 || status == 410: "Token Hub 额度接口不可用"
         case .httpStatus: "Token Hub 后台暂时不可用"
-        case .responseTooLarge, .malformedResponse, .noRecognizedWindows: "Token Hub 返回数据无法核验"
+        case .rateLimited: "Token Hub 请求受到限流，请稍后重试"
+        case .responseTooLarge, .malformedResponse, .noRecognizedWindows: "Token Hub 返回数据无法核验，接口格式可能已变更"
         case .duplicateWindow, .duplicateMonthly: "Token Hub 返回了重复额度窗口"
         case .transportFailed: "Token Hub 网络请求失败"
         }
@@ -1204,8 +1213,8 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         timer?.invalidate(); timer = nil
         cancelLocalScanSchedule()
         cancelTokenHubSchedule()
-        for observer in tokenHubWorkspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
-        tokenHubWorkspaceObservers.removeAll()
+        stopTokenHubRecoveryObservers()
+        resetTokenHubRefreshState()
     }
 
     private func stopBackgroundServices() {
@@ -1350,6 +1359,10 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         }
         if tokenHubAutomaticReadingEnabled { checkTokenHubPermissionIfDue(scheduleIfGranted: false) }
         guard !tokenHubDirectScanInFlight else { return }
+        if tokenHubDirectCooldownUntil > timing.monotonicNow() {
+            scheduleTokenHubRefresh(after: 0)
+            return
+        }
 
         let version = tokenHubGeneration
         let now = observationNow ?? tokenHubNow()
@@ -1428,13 +1441,17 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         tokenHubQuotaFailure = nil
         tokenHubDirectFailure = nil
         tokenHubQuotaIsDirect = true
+        lastSuccessfulTokenHubReadAt = tokenHubQuotaSnapshot?.observedAt
+        tokenHubDirectRetryAttempt = 0
+        tokenHubDirectCooldownUntil = 0
         sourceReadinessText = "企业额度已自动读取 Token Hub 后台"
-        scheduleTokenHubRefresh(after: interval)
+        scheduleTokenHubRefresh(after: tokenHubRefreshSignalPending ? 0 : interval)
     }
 
     private func tokenHubStatusFailed(_ error: Error, interval: TimeInterval) {
         hasCompletedInitialQuotaRead = true
         let failure = (error as? TokenHubDirectQuotaFailure) ?? .transportFailed
+        if failure == .identityChanged { lastSuccessfulTokenHubReadAt = nil }
         tokenHubQuotaSnapshot = nil
         tokenHubQuotaIsDirect = false
         tokenHubDirectFailure = failure
@@ -1455,11 +1472,28 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         tokenHubQuotaStatus = .accessFailed
         tokenHubQuotaFailure = nil
         sourceReadinessText = "企业后台直接来源：\(directFailureText(failure))"
-        // 已有授权时才使用 AX 兼容回退，不影响后台直读。
+        let transient: Bool
+        let serverDelay: TimeInterval?
+        switch failure {
+        case .transportFailed: transient = true; serverDelay = nil
+        case .httpStatus(let status): transient = (500...599).contains(status); serverDelay = nil
+        case .rateLimited(let retryAfter): transient = true; serverDelay = retryAfter
+        default: transient = false; serverDelay = nil
+        }
+        if transient {
+            tokenHubDirectRetryAttempt = min(tokenHubDirectRetryAttempt + 1, 3)
+            let factor = Double(1 << tokenHubDirectRetryAttempt)
+            let delay = serverDelay.map { max(interval, $0) }
+                ?? interval + min(300, interval * (factor - 1))
+            tokenHubDirectCooldownUntil = timing.monotonicNow() + delay
+        } else {
+            tokenHubDirectRetryAttempt = 0
+            tokenHubDirectCooldownUntil = 0
+        }
+        // AX 回退和补刷共用下一轮直读的最早时间。
+        scheduleTokenHubRefresh(after: interval)
         if tokenHubAutomaticReadingEnabled, cachedTokenHubPermission, !isFixtureUsingNativeTokenHubReader {
             refreshTokenHubQuotaUsingAccessibility()
-        } else {
-            scheduleTokenHubRefresh(after: interval)
         }
     }
 
@@ -1556,6 +1590,14 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         cancelTokenHubSchedule()
         tokenHubQuotaSnapshot = nil; tokenHubQuotaFailure = nil; tokenHubDirectFailure = nil
         tokenHubQuotaIsDirect = false; tokenHubDirectScanInFlight = false; tokenHubQuotaStatus = status
+        resetTokenHubRefreshState()
+    }
+
+    private func resetTokenHubRefreshState() {
+        tokenHubDirectRetryAttempt = 0
+        tokenHubDirectCooldownUntil = 0
+        tokenHubRefreshSignalPending = false
+        lastSuccessfulTokenHubReadAt = nil
     }
 
     func applyTokenHubQuotaResult(_ result: TokenHubQuotaResult, generation resultGeneration: UInt64,
@@ -1620,13 +1662,26 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         cancelTokenHubSchedule()
         let version = tokenHubGeneration
         let ticket = tokenHubRefreshTicket
-        tokenHubRefreshWork = timing.schedule(max(0, seconds)) { [weak self] in
+        let cooldownRemaining = max(0, tokenHubDirectCooldownUntil - timing.monotonicNow())
+        tokenHubRefreshWork = timing.schedule(max(0, seconds, cooldownRemaining)) { [weak self] in
             guard let self, self.tokenHubRefreshTicket == ticket else { return }
             self.tokenHubRefreshWork = nil
             guard !self.isShuttingDown, self.tokenHubGeneration == version,
                   self.config.dataSource == "localCodex", self.tokenHubQuotaReadingEnabled else { return }
+            guard !self.tokenHubDirectScanInFlight else { return }
+            self.tokenHubRefreshSignalPending = false
             self.refreshTokenHubQuota()
         }
+    }
+
+    /// Coalesced wake/network recovery signal. It never bypasses an active
+    /// monotonic retry cooldown and never creates a second in-flight read.
+    func tokenHubRefreshSignal() {
+        guard isPreview || backgroundServicesStarted, usesDirectQuotaSource,
+              config.dataSource == "localCodex", tokenHubQuotaReadingEnabled, !isShuttingDown else { return }
+        guard !tokenHubRefreshSignalPending else { return }
+        tokenHubRefreshSignalPending = true
+        if !tokenHubDirectScanInFlight { scheduleTokenHubRefresh(after: 0) }
     }
 
     static func shouldSuppressNativeTokenHubRead(isTestFixture: Bool, scannerIsNative: Bool) -> Bool {
@@ -1654,12 +1709,49 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
             }
             tokenHubWorkspaceObservers.append(observer)
         }
+        guard usesDirectQuotaSource else { return }
+        tokenHubWorkspaceObservers.append(center.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.tokenHubRefreshSignal() }
+        })
+        let monitor = NWPathMonitor()
+        tokenHubNetworkMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            let available = path.status == .satisfied
+            Task { @MainActor in
+                guard let self, let monitor, self.tokenHubNetworkMonitor === monitor else { return }
+                let reconnected = self.tokenHubNetworkAvailable == false && available
+                self.tokenHubNetworkAvailable = available
+                if reconnected { self.tokenHubRefreshSignal() }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "TokenStatMenu.TokenHubNetwork"))
+    }
+
+    private func stopTokenHubRecoveryObservers() {
+        for observer in tokenHubWorkspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        tokenHubWorkspaceObservers.removeAll()
+        tokenHubNetworkMonitor?.cancel()
+        tokenHubNetworkMonitor = nil
+        tokenHubNetworkAvailable = nil
     }
 
     /// 生命周期接入点，仅处理元数据，不读取 AX 值或目标内容。
     func tokenHubApplicationDidTerminate(bundleIdentifier: String) {
         guard isPreview || backgroundServicesStarted else { return }
         guard bundleIdentifier == TokenHubTarget.bundleID, !isShuttingDown else { return }
+        if usesDirectQuotaSource {
+            // Direct quota reads do not depend on the Hub UI process.  A
+            // termination only invalidates the accessibility generation;
+            // preserve an in-flight worker and its successor schedule.
+            invalidateAccessibilityQuota(status: .targetNotRunning)
+            if config.dataSource == "localCodex", tokenHubQuotaReadingEnabled,
+               !tokenHubDirectScanInFlight, tokenHubRefreshWork == nil {
+                scheduleTokenHubRefresh(after: config.refreshSeconds)
+            }
+            return
+        }
         invalidateTokenHubQuota(status: config.dataSource == "localCodex" ? .targetNotRunning : .disabled)
     }
 
@@ -1667,6 +1759,15 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
     func tokenHubApplicationDidLaunch(bundleIdentifier: String) {
         guard isPreview || backgroundServicesStarted else { return }
         guard bundleIdentifier == TokenHubTarget.bundleID, !isShuttingDown else { return }
+        if usesDirectQuotaSource, directQuota.workerFetch != nil {
+            invalidateAccessibilityQuota(status: .targetNotRunning)
+            if !tokenHubDirectScanInFlight, !tokenHubQuotaIsDirect {
+                tokenHubRefreshSignal()
+            }
+            return
+        }
+        // The legacy test seam provides an explicit process identity. A
+        // relaunch replaces that identity, unlike the production worker.
         invalidateTokenHubQuota(status: config.dataSource == "localCodex" && tokenHubQuotaReadingEnabled
             ? .targetNotRunning : .disabled)
         guard config.dataSource == "localCodex", tokenHubQuotaReadingEnabled,

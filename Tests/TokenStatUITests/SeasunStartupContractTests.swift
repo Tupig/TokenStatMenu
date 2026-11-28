@@ -11,6 +11,24 @@ import Vision
 /// PE approval, and after the product implementation provides this interface.
 @MainActor
 final class SeasunStartupContractTests: XCTestCase {
+    func testUpdaterDefaultSourceIsFixedProjectReleasesHTTPSPage() throws {
+        let url = try XCTUnwrap(AppUpdateSource.projectReleasesURL)
+        XCTAssertEqual(url.absoluteString, "https://github.com/Tupig/TokenStatMenu/releases")
+        XCTAssertEqual(url.scheme, "https")
+        XCTAssertEqual(url.host, "github.com")
+        XCTAssertEqual(url.path, "/Tupig/TokenStatMenu/releases")
+        XCTAssertNil(url.user)
+        XCTAssertNil(url.password)
+        XCTAssertNil(url.port)
+        XCTAssertFalse(url.absoluteString.contains("brew"))
+    }
+
+    func testUpdaterActionInjectsCanonicalURLIntoOpenURLHandler() throws {
+        var opened: URL?
+        AppUpdateSource.openProjectReleases { opened = $0 }
+        XCTAssertEqual(opened?.absoluteString, "https://github.com/Tupig/TokenStatMenu/releases")
+    }
+
     private struct IsolatedConfig {
         let directory: URL
         let file: URL

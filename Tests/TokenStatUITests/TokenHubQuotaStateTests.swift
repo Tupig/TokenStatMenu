@@ -1448,7 +1448,8 @@ final class TokenHubQuotaStateTests: XCTestCase {
         XCTAssertEqual(model.tokenHubQuotaSnapshot, snapshot, "the AX-only switch must not clear direct enterprise data")
         XCTAssertEqual(model.freshTokenHubQuota(at: clock.now), snapshot, "direct data remains selected with AX compatibility off")
         model.tokenHubApplicationDidTerminate(bundleIdentifier: TokenHubTarget.bundleID)
-        XCTAssertNil(model.tokenHubQuotaSnapshot)
+        XCTAssertEqual(model.tokenHubQuotaSnapshot, snapshot,
+            "direct snapshot survives Hub UI termination")
         model.tokenHubApplicationDidLaunch(bundleIdentifier: TokenHubTarget.bundleID)
         guard await waitForDirectRequests(2, harness: harness) else { return }
         harness.complete(2)
@@ -1508,8 +1509,9 @@ final class TokenHubQuotaStateTests: XCTestCase {
         XCTAssertEqual(model.tokenHubQuotaSnapshot?.observedAt, clock.now)
 
         model.tokenHubApplicationDidTerminate(bundleIdentifier: TokenHubTarget.bundleID)
-        XCTAssertNil(model.tokenHubQuotaSnapshot, "exit clears a previously accepted direct snapshot synchronously")
-        XCTAssertFalse(model.tokenHubQuotaIsDirect)
+        XCTAssertEqual(model.tokenHubQuotaSnapshot?.observedAt, clock.now,
+            "direct snapshot remains current after Hub UI termination")
+        XCTAssertTrue(model.tokenHubQuotaIsDirect)
     }
 
     func testDisabledAXCompatibilityCannotFallbackAfterDirectFailure() async {
@@ -1634,7 +1636,7 @@ final class TokenHubQuotaStateTests: XCTestCase {
         defer { model.shutdown(); harness.finishPending(); releaseAX.release() }
         model.refreshTokenHubQuota()
         guard await waitForDirectRequests(1, harness: harness) else { return }
-        harness.complete(1, failure: .transportFailed)
+        harness.complete(1, failure: .malformedResponse)
         await fulfillment(of: [axStarted], timeout: 2)
 
         clock.now = clock.now.addingTimeInterval(1)
@@ -2195,6 +2197,63 @@ final class TokenHubQuotaStateTests: XCTestCase {
 
 #if TOKENSTAT_BP38_C01
 extension TokenHubQuotaStateTests {
+    /// IQ-01/C1: a production worker result remains valid when Hub exits while
+    /// the direct read is in flight; the next direct read remains schedulable.
+    func testIQ01DirectWorkerSurvivesHubTerminationAndContinuesPolling() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_100_000)
+        let identity = TokenHubIdentity(pid: 91_001, bundleID: TokenHubTarget.bundleID,
+            executablePath: "/Applications/Synthetic IQ Hub.app/Contents/MacOS/Hub")
+        let firstGate = HubScanGate()
+        let monotonic = BP38LockedMonotonicClock()
+        let scheduler = BP38ManualScheduler(monotonic: monotonic)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let snapshot = TokenHubQuotaSnapshot(identity: identity,
+            fiveHour: TokenHubWindowQuota(kind: .fiveHour, usedAmount: 3, limitAmount: 10,
+                sourceSymbol: "$", usedPercent: 30, resetDisplay: "synthetic"),
+            sevenDay: nil, monthly: nil, observedAt: now)
+        let direct = TokenHubDirectQuotaDependencies(discoverTarget: { identity },
+            identityIsCurrent: { $0 == identity }, fetch: { _, _ in snapshot },
+            workerFetch: { _ in
+                let call = calls.withLock { value -> Int in value += 1; return value }
+                if call == 1 { await firstGate.wait() }
+                return DirectQuotaTransportSnapshot(snapshot: snapshot)
+            })
+        let permission = HubTestPermission(); permission.trusted = false
+        let scanner = HubTestScanner(result: TokenHubQuotaResult(status: .targetNotRunning,
+            snapshot: nil, failure: nil))
+        let timing = AppModelTimingDependencies(wallNow: { now }, monotonicNow: { monotonic.now },
+            schedule: { delay, operation in scheduler.schedule(delay, operation) })
+        let model = AppModel(preview: true, timing: timing, directQuota: direct,
+            tokenHubPermissionProvider: permission, tokenHubAXSource: scanner.source)
+        defer { model.shutdown() }
+        model.config.dataSource = "localCodex"
+        model.config.refreshSeconds = 60
+        model.tokenHubAutomaticReadingEnabled = false
+        model.refreshTokenHubQuota(observationNow: now)
+        for _ in 0..<100 where calls.withLock({ $0 }) < 1 { await Task.yield() }
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        model.tokenHubApplicationDidTerminate(bundleIdentifier: TokenHubTarget.bundleID)
+        model.tokenHubApplicationDidLaunch(bundleIdentifier: TokenHubTarget.bundleID)
+        firstGate.release()
+        for _ in 0..<100 where model.tokenHubQuotaSnapshot == nil { await Task.yield() }
+        XCTAssertEqual(model.tokenHubQuotaSnapshot?.fiveHour?.usedAmount, Decimal(3),
+            "Hub exit invalidates AX only; the in-flight direct worker result remains usable")
+        XCTAssertTrue(model.tokenHubQuotaIsDirect)
+        XCTAssertEqual(scheduler.activeEntryCount(at: 60), 1,
+            "worker completion retains the direct polling schedule after Hub exit")
+        for poll in 1...3 {
+            scheduler.advance(to: Double(poll * 60))
+            for _ in 0..<100 where calls.withLock({ $0 }) < poll + 1 { await Task.yield() }
+            XCTAssertEqual(calls.withLock { $0 }, poll + 1,
+                "automatic direct poll (poll) starts exactly once after Hub exit")
+            for _ in 0..<100 where scheduler.activeEntryCount(at: Double((poll + 1) * 60)) != 1 {
+                await Task.yield()
+            }
+            XCTAssertEqual(scheduler.activeEntryCount(at: Double((poll + 1) * 60)), 1,
+                "automatic direct poll (poll) retains exactly one successor schedule")
+        }
+    }
+
     func testBP38C01MainActorScheduledScanUsesWorkerStartClock() async {
         let base = Date(timeIntervalSince1970: 1_800_000_000)
         let wall = BP38LockedWallClock(base)
@@ -2390,6 +2449,65 @@ extension TokenHubQuotaStateTests {
 
 #if TOKENSTAT_BP38_C02
 extension TokenHubQuotaStateTests {
+    /// IQ-02/C2: transient query failures back off with a bounded schedule,
+    /// retain unknown values, and return to the configured interval on success.
+    func testIQ02TransientDirectFailuresBackoffAndRecover() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_200_000)
+        let monotonic = BP38LockedMonotonicClock()
+        let scheduler = BP38ManualScheduler(monotonic: monotonic)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let identity = TokenHubIdentity(pid: 92_002, bundleID: TokenHubTarget.bundleID,
+            executablePath: "/Applications/Synthetic IQ Hub.app/Contents/MacOS/Hub")
+        let snapshot = TokenHubQuotaSnapshot(identity: identity,
+            fiveHour: TokenHubWindowQuota(kind: .fiveHour, usedAmount: 4, limitAmount: 10,
+                sourceSymbol: "$", usedPercent: 40, resetDisplay: "synthetic"),
+            sevenDay: nil, monthly: nil, observedAt: now)
+        let direct = TokenHubDirectQuotaDependencies(discoverTarget: { identity },
+            identityIsCurrent: { $0 == identity }, fetch: { _, _ in snapshot },
+            workerFetch: { _ in
+                let call = calls.withLock { value -> Int in value += 1; return value }
+                switch call {
+                case 1: throw TokenHubDirectQuotaFailure.rateLimited(180)
+                case 2: throw TokenHubDirectQuotaFailure.transportFailed
+                default: return DirectQuotaTransportSnapshot(snapshot: snapshot)
+                }
+            })
+        let permission = HubTestPermission(); permission.trusted = false
+        let scanner = HubTestScanner(result: TokenHubQuotaResult(status: .targetNotRunning,
+            snapshot: nil, failure: nil))
+        let timing = AppModelTimingDependencies(wallNow: { now }, monotonicNow: { monotonic.now },
+            schedule: { delay, operation in scheduler.schedule(delay, operation) })
+        let model = AppModel(preview: true, timing: timing, directQuota: direct,
+            tokenHubPermissionProvider: permission, tokenHubAXSource: scanner.source)
+        defer { model.shutdown() }
+        model.config.dataSource = "localCodex"; model.config.refreshSeconds = 60
+        model.tokenHubAutomaticReadingEnabled = false
+        model.refreshTokenHubQuota(observationNow: now)
+        for _ in 0..<100 where calls.withLock({ $0 }) < 1 { await Task.yield() }
+        XCTAssertNil(model.tokenHubQuotaSnapshot)
+        for _ in 0..<100 where scheduler.activeEntryCount(at: 180) != 1 { await Task.yield() }
+        XCTAssertEqual(scheduler.activeEntryCount(at: 180), 1,
+            "429 observes the server's bounded Retry-After")
+        model.tokenHubRefreshSignal()
+        model.tokenHubRefreshSignal()
+        scheduler.advance(to: 179)
+        XCTAssertEqual(calls.withLock { $0 }, 1, "recovery signals cannot bypass Retry-After")
+        XCTAssertEqual(scheduler.activeEntryCount(at: 180), 1, "recovery signals share one successor")
+        scheduler.advance(to: 180)
+        for _ in 0..<100 where calls.withLock({ $0 }) < 2 { await Task.yield() }
+        XCTAssertNil(model.tokenHubQuotaSnapshot)
+        for _ in 0..<100 where scheduler.activeEntryCount(at: 420) != 1 { await Task.yield() }
+        XCTAssertEqual(scheduler.activeEntryCount(at: 420), 1,
+            "a second transient failure doubles the bounded backoff")
+        scheduler.advance(to: 420)
+        for _ in 0..<100 where calls.withLock({ $0 }) < 3 { await Task.yield() }
+        for _ in 0..<100 where model.tokenHubQuotaSnapshot == nil { await Task.yield() }
+        XCTAssertEqual(model.tokenHubQuotaSnapshot?.fiveHour?.usedAmount, Decimal(4))
+        XCTAssertEqual(model.lastSuccessfulTokenHubReadAt, now)
+        XCTAssertEqual(scheduler.activeEntryCount(at: 480), 1,
+            "successful recovery returns to the configured refresh interval")
+    }
+
     func testBP38C02TimerProjectionAndBetweenTickResponseReachEveryPresentationSurface() async throws {
         _ = NSApplication.shared
         let base = Date(timeIntervalSince1970: 1_800_000_000)
