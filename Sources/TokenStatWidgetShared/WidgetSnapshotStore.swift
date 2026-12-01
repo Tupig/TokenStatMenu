@@ -251,7 +251,10 @@ public enum WidgetSnapshotStore {
         discardStaleTemporary(dirfd)
         let fd = openat(dirfd, temporaryName,
                         O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw StoreError.existingObject }
+        guard fd >= 0 else {
+            let error = errno
+            throw error == EEXIST ? StoreError.existingObject : StoreError.ioFailure
+        }
         var handedOff = false
         defer { if !handedOff { close(fd) } }
         do {

@@ -14,9 +14,20 @@ struct WidgetEntry: TimelineEntry {
 /// 小组件视图：数据缺失时显示“未知”，不借用其他窗口的值或将过期数据当作当前值。
 struct WidgetEntryView: View {
     let entry: WidgetEntry
+    let wallClock: () -> Date
     @Environment(\.displayScale) private var displayScale
 
+    init(entry: WidgetEntry, wallClock: @escaping () -> Date = { .now }) {
+        self.entry = entry
+        self.wallClock = wallClock
+    }
+
     private var snapshot: WidgetQuotaSnapshot? { entry.snapshot }
+
+    static func evaluationDate(entryDate: Date, snapshot: WidgetQuotaSnapshot, wallClock: Date) -> Date {
+        guard wallClock >= snapshot.writtenAt else { return wallClock }
+        return max(entryDate, wallClock)
+    }
 
     var body: some View {
         Group {
@@ -57,7 +68,7 @@ struct WidgetEntryView: View {
     /// 三组额度在方形小组件内均匀分布，避免全部挤在顶部。
     private func content(_ snapshot: WidgetQuotaSnapshot) -> some View {
         // 边界时间线负责推进；渲染若延迟，仍按实际时间拒绝过期数据。
-        let now = max(entry.date, Date.now)
+        let now = Self.evaluationDate(entryDate: entry.date, snapshot: snapshot, wallClock: wallClock())
         let fiveState = snapshot.currentState(.fiveHour, at: now)
         let sevenState = snapshot.currentState(.sevenDay, at: now)
         let monthlyState = snapshot.currentState(.monthly, at: now)

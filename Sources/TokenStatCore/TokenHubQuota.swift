@@ -146,6 +146,7 @@ public struct TokenHubQuotaPass: Equatable, Sendable {
     public let sevenDay: TokenHubWindowObservation?
     public let monthlyContainerCount: Int
     public let monthly: TokenHubMonthlyObservation?
+    let splitSevenDay: Bool
     public init(rootIdentity: TokenHubIdentity, quotaGroupCount: Int, fiveHourMarkerSeen: Bool,
                 fiveHour: TokenHubWindowObservation?, sevenDayMarkerSeen: Bool,
                 sevenDay: TokenHubWindowObservation?, monthlyContainerCount: Int,
@@ -154,6 +155,17 @@ public struct TokenHubQuotaPass: Equatable, Sendable {
         self.fiveHourMarkerSeen = fiveHourMarkerSeen; self.fiveHour = fiveHour
         self.sevenDayMarkerSeen = sevenDayMarkerSeen; self.sevenDay = sevenDay
         self.monthlyContainerCount = monthlyContainerCount; self.monthly = monthly
+        self.splitSevenDay = false
+    }
+    init(rootIdentity: TokenHubIdentity, quotaGroupCount: Int, fiveHourMarkerSeen: Bool,
+         fiveHour: TokenHubWindowObservation?, sevenDayMarkerSeen: Bool,
+         sevenDay: TokenHubWindowObservation?, monthlyContainerCount: Int,
+         monthly: TokenHubMonthlyObservation?, splitSevenDay: Bool) {
+        self.rootIdentity = rootIdentity; self.quotaGroupCount = quotaGroupCount
+        self.fiveHourMarkerSeen = fiveHourMarkerSeen; self.fiveHour = fiveHour
+        self.sevenDayMarkerSeen = sevenDayMarkerSeen; self.sevenDay = sevenDay
+        self.monthlyContainerCount = monthlyContainerCount; self.monthly = monthly
+        self.splitSevenDay = splitSevenDay
     }
 }
 
@@ -233,7 +245,7 @@ public enum TokenHubQuotaParser {
             return fail(count == 0 ? .quotaGroupMissing : .duplicateQuotaGroup,
                         count == 0 ? .quotaGroupUnavailable : .unsupportedLayout)
         }
-        func checkedWindow(_ kind: TokenHubWindowKind, marker: Bool,
+        func checkedWindow(_ kind: TokenHubWindowKind, marker: Bool, allowUnknownReset: Bool = false,
                            value: TokenHubWindowObservation?) -> Result<TokenHubWindowQuota?, TokenHubQuotaFailure> {
             guard marker || value != nil else { return .success(nil) }
             guard let value,
@@ -242,22 +254,30 @@ public enum TokenHubQuotaParser {
                   let amountText = value.amountText,
                   let progressLabel = value.progressLabel,
                   let progress = value.progressValue,
-                  value.resetLabelSeen,
-                  let reset = value.resetText,
+                  (value.resetLabelSeen || allowUnknownReset),
                   progressLabel == (kind == .fiveHour ? "5 小时限额已用比例" : "7 天限额已用比例") else {
                 return .failure(.malformedPresentField(kind == .fiveHour ? .fiveHour : .sevenDay))
             }
-            guard let textPercent = parsePercent(percentText), textPercent >= 0, textPercent <= 100,
+            guard let textPercent = (allowUnknownReset ? parseStandalonePercent(percentText) : parsePercent(percentText)), textPercent >= 0, textPercent <= 100,
                   progress >= 0, progress <= 100, abs(textPercent - progress) <= Decimal(string: "0.1")!,
                   let amount = parseAmountPair(amountText), amount.used >= 0, amount.limit > 0,
-                  amount.used <= amount.limit,
-                  let resetText = validReset(reset) else {
+                  amount.used <= amount.limit else {
+                return .failure(.malformedPresentField(kind == .fiveHour ? .fiveHour : .sevenDay))
+            }
+            if allowUnknownReset {
+                guard !value.resetLabelSeen, value.resetText == nil, amount.symbol == "🪙" else {
+                    return .failure(.malformedPresentField(.sevenDay))
+                }
+                return .success(TokenHubWindowQuota(kind: kind, usedAmount: amount.used, limitAmount: amount.limit,
+                                                     sourceSymbol: amount.symbol, usedPercent: progress, resetDisplay: "未知"))
+            }
+            guard value.resetLabelSeen, let reset = value.resetText, let resetText = validReset(reset) else {
                 return .failure(.malformedPresentField(kind == .fiveHour ? .fiveHour : .sevenDay))
             }
             return .success(TokenHubWindowQuota(kind: kind, usedAmount: amount.used, limitAmount: amount.limit,
                                                  sourceSymbol: amount.symbol, usedPercent: progress, resetDisplay: resetText))
         }
-        typealias ParsedPass = (five: TokenHubWindowQuota?, seven: TokenHubWindowQuota?, monthly: TokenHubMonthlyUsage?)
+        typealias ParsedPass = (five: TokenHubWindowQuota?, seven: TokenHubWindowQuota?, monthly: TokenHubMonthlyUsage?, splitPercent: Decimal?)
         func parse(_ pass: TokenHubQuotaPass) -> Result<ParsedPass, TokenHubQuotaFailure> {
             if pass.monthlyContainerCount > 1 { return .failure(.duplicateMonthlyContainer) }
             if pass.monthlyContainerCount < 0 { return .failure(.axError) }
@@ -267,10 +287,12 @@ public enum TokenHubQuotaParser {
             case .failure(let failure): return .failure(failure)
             }
             let seven: TokenHubWindowQuota?
-            switch checkedWindow(.sevenDay, marker: pass.sevenDayMarkerSeen, value: pass.sevenDay) {
+            switch checkedWindow(.sevenDay, marker: pass.sevenDayMarkerSeen,
+                                 allowUnknownReset: pass.splitSevenDay, value: pass.sevenDay) {
             case .success(let value): seven = value
             case .failure(let failure): return .failure(failure)
             }
+            if pass.splitSevenDay && seven?.sourceSymbol != "🪙" { return .failure(.malformedPresentField(.sevenDay)) }
             var monthly: TokenHubMonthlyUsage?
             if pass.monthlyContainerCount == 1 {
                 guard let raw = pass.monthly?.amountText, let amount = parseSingleAmount(raw) else {
@@ -280,7 +302,9 @@ public enum TokenHubQuotaParser {
             } else if pass.monthly != nil {
                 return .failure(.malformedPresentField(.monthly))
             }
-            return .success((five, seven, monthly))
+            let splitPercent = pass.splitSevenDay ? pass.sevenDay?.usedPercentText.flatMap(parseStandalonePercent) : nil
+            if pass.splitSevenDay && splitPercent == nil { return .failure(.malformedPresentField(.sevenDay)) }
+            return .success((five, seven, monthly, splitPercent))
         }
         let first: ParsedPass
         switch parse(observation.first) {
@@ -292,7 +316,8 @@ public enum TokenHubQuotaParser {
         case .success(let value): second = value
         case .failure(let failure): return fail(failure)
         }
-        guard first.five == second.five, first.seven == second.seven, first.monthly == second.monthly else {
+        guard first.five == second.five, first.seven == second.seven, first.monthly == second.monthly,
+              first.splitPercent == second.splitPercent else {
             return fail(.doubleReadMismatch)
         }
         let five = first.five, seven = first.seven, monthly = first.monthly
@@ -310,6 +335,13 @@ public enum TokenHubQuotaParser {
               let numberRange = Range(result.range(at: 1), in: text) else { return nil }
         let number = String(text[numberRange])
         return Decimal(string: number, locale: Locale(identifier: "en_US_POSIX"))
+    }
+    private static func parseStandalonePercent(_ text: String) -> Decimal? {
+        let pattern = #"^([0-9]+(?:\.[0-9]+)?)%$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let result = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let numberRange = Range(result.range(at: 1), in: text) else { return nil }
+        return Decimal(string: String(text[numberRange]), locale: Locale(identifier: "en_US_POSIX"))
     }
 
     private struct ParsedAmount { let used: Decimal; let limit: Decimal; let symbol: String }

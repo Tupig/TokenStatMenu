@@ -20,7 +20,7 @@ final class WidgetCoinRoundingTests: XCTestCase {
         let entry = WidgetEntry(date: now, snapshot: snapshot, channelAvailable: true)
         let bounds = NSRect(x: 0, y: 0, width: 164, height: 164)
         let containerBounds = NSRect(x: 0, y: 0, width: bounds.width + 248, height: bounds.height)
-        let productView = WidgetEntryView(entry: entry)
+        let productView = WidgetEntryView(entry: entry, wallClock: { now })
             .frame(width: bounds.width, height: bounds.height)
         let host = NSHostingView(rootView: productView)
         host.frame = bounds

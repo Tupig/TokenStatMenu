@@ -331,6 +331,73 @@ final class DevWidgetProbeTests: XCTestCase {
                        "an unowned object is never rewritten")
     }
 
+    func testWriteRejectsOversizedInputAndPreservesStaleTemporaryObject() throws {
+        let (root, dirfd) = try temporaryDirectory()
+        defer { close(dirfd); try? FileManager.default.removeItem(at: root) }
+        XCTAssertThrowsError(try DevWidgetSnapshotStore.writeIfAbsent(
+            Data(repeating: 0x61, count: 8_193), directory: dirfd)) { error in
+            XCTAssertEqual(error as? DevWidgetSnapshotStore.StoreError, .unsafeObject)
+        }
+        let temporary = root.appendingPathComponent(DevWidgetIdentity.temporaryFile)
+        try Data("stale".utf8).write(to: temporary)
+        XCTAssertEqual(chmod(temporary.path, 0o600), 0)
+        let sample = try XCTUnwrap(DevWidgetSnapshot.sample(1, atMs: nowMs))
+        XCTAssertThrowsError(try DevWidgetSnapshotStore.writeIfAbsent(sample, directory: dirfd)) { error in
+            XCTAssertEqual(error as? DevWidgetSnapshotStore.StoreError, .existingObject)
+        }
+        XCTAssertEqual(try Data(contentsOf: temporary), Data("stale".utf8),
+                       "an unrelated temporary object must not be deleted")
+    }
+
+    func testReadOnlyDirectoryReportsIOFailureThroughHostRunner() throws {
+        try XCTSkipIf(geteuid() == 0, "root can bypass directory write permissions")
+        let (root, dirfd) = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        defer { close(dirfd) }
+        let first = try XCTUnwrap(DevWidgetSnapshot.sample(1, atMs: nowMs))
+        let second = try XCTUnwrap(DevWidgetSnapshot.sample(2, atMs: nowMs))
+        _ = try DevWidgetSnapshotStore.writeIfAbsent(first, directory: dirfd)
+        let file = root.appendingPathComponent(DevWidgetIdentity.file)
+        let temporary = root.appendingPathComponent(DevWidgetIdentity.temporaryFile)
+
+        guard fchmod(dirfd, 0o500) == 0 else { return XCTFail("could not make fixture read-only") }
+        defer { fchmod(dirfd, 0o700) }
+        XCTAssertThrowsError(try DevWidgetSnapshotStore.writeFirstOrReplace(second, directory: dirfd)) { error in
+            XCTAssertEqual(error as? DevWidgetSnapshotStore.StoreError, .ioFailure)
+        }
+        let result = try XCTUnwrap(DevProbeHostRunner.run(["--widget-probe=2"],
+            configured: { self.team }, entitlements: { [self.team] }, authorize: { true },
+            nowMs: { self.nowMs }, pid: 8, write: { data, io in
+                _ = try DevWidgetSnapshotStore.writeFirstOrReplace(data, directory: dirfd, io: io)
+            }))
+        XCTAssertEqual(result.exitCode, 74)
+        XCTAssertEqual(result.reason, "ioFailure")
+        XCTAssertEqual(try Data(contentsOf: file), first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.path))
+
+        guard fchmod(dirfd, 0o700) == 0 else { return XCTFail("could not restore fixture write access") }
+        _ = try DevWidgetSnapshotStore.writeFirstOrReplace(second, directory: dirfd)
+        XCTAssertEqual(try Data(contentsOf: file), second)
+    }
+
+    func testTemporarySymlinkRemainsAConflict() throws {
+        let (root, dirfd) = try temporaryDirectory()
+        defer { close(dirfd); try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("target")
+        let temporary = root.appendingPathComponent(DevWidgetIdentity.temporaryFile)
+        let original = Data("original".utf8)
+        try original.write(to: target)
+        guard symlink(target.path, temporary.path) == 0 else { return XCTFail("could not create fixture link") }
+
+        let sample = try XCTUnwrap(DevWidgetSnapshot.sample(1, atMs: nowMs))
+        XCTAssertThrowsError(try DevWidgetSnapshotStore.writeIfAbsent(sample, directory: dirfd)) { error in
+            XCTAssertEqual(error as? DevWidgetSnapshotStore.StoreError, .existingObject)
+        }
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: temporary.path), target.path)
+        XCTAssertEqual(try Data(contentsOf: target), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(DevWidgetIdentity.file).path))
+    }
+
     private func temporaryDirectory() throws -> (URL, Int32) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("tokenstat-dev-widget-\(UUID().uuidString)", isDirectory: true)

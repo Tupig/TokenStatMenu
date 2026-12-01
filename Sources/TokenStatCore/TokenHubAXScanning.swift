@@ -202,6 +202,7 @@ public struct TokenHubQuotaScanner {
                 var fiveMarkers = 0, sevenMarkers = 0
                 var fiveProgressMarkers = 0, sevenProgressMarkers = 0
                 var five: TokenHubWindowObservation?, seven: TokenHubWindowObservation?
+                var splitSevenDay = false
                 var monthly: TokenHubMonthlyObservation?
                 func isWithinMonthly(_ node: Int) -> Bool {
                     var cursor: Int? = node
@@ -224,10 +225,57 @@ public struct TokenHubQuotaScanner {
                     let boundary = min(nextWindow, nextMonthly)
                     let range = (titleIndex + 1)..<boundary
                     let expectedProgress = kind == .fiveHour ? "5 小时限额已用比例" : "7 天限额已用比例"
-                    let allAmountRows = range.filter { i in records[i].role == .staticText && records[i].text?.hasPrefix("$") == true }
-                    let amounts = range.filter { i in
-                        records[i].role == .staticText && records[i].text?.hasPrefix("$") == true && records[i].text?.contains("/") == true
+                    if kind == .sevenDay && title == "7 天限额" {
+                        let meaningful = range.filter { i in
+                            if records[i].role == .staticText { return !(records[i].text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                            return records[i].role == .progressIndicator
+                        }
+                        guard meaningful.count == 6,
+                              let countdown = meaningful.first,
+                              records[countdown].role == .staticText,
+                              records[countdown].text?.range(of: #"^[0-9]+ 秒后刷新$"#, options: .regularExpression) != nil,
+                              meaningful.count == 6 else { throw ScanIssue.failure(.malformedPresentField(.sevenDay)) }
+                        let percent = meaningful[1], used = meaningful[2], amount = meaningful[3]
+                        let usageProgress = meaningful[4], resetProgress = meaningful[5]
+                        guard records[percent].role == .staticText,
+                              records[percent].text?.range(of: #"^[0-9]+(?:\.[0-9]+)?%$"#, options: .regularExpression) != nil,
+                              records[used].role == .staticText, records[used].text == "已用",
+                              records[amount].role == .staticText, records[amount].text.map(tokenHubAXAmountCandidate) == true,
+                              records[amount].text?.contains("/") == true,
+                              records[usageProgress].role == .progressIndicator,
+                              records[usageProgress].progressLabel == "7 天限额已用比例",
+                              records[resetProgress].role == .progressIndicator,
+                              records[resetProgress].progressLabel == "重置进度",
+                              nodeParent[records[titleIndex].node] == nodeParent[records[percent].node],
+                              nodeParent[records[titleIndex].node] == nodeParent[records[used].node],
+                              nodeParent[records[usageProgress].node] == nodeParent[records[resetProgress].node],
+                              nodeParent[records[countdown].node] != nodeParent[records[titleIndex].node] else {
+                            throw ScanIssue.failure(.malformedPresentField(.sevenDay))
+                        }
+                        func belongsToQuota(_ node: Int) -> Bool {
+                            var cursor: Int? = node
+                            while let current = cursor {
+                                if current == quotaGroup { return true }
+                                cursor = nodeParent[current]
+                            }
+                            return false
+                        }
+                        guard [titleIndex, countdown, percent, used, amount, usageProgress, resetProgress].allSatisfy({ belongsToQuota(records[$0].node) }) else {
+                            throw ScanIssue.failure(.malformedPresentField(.sevenDay))
+                        }
+                        splitSevenDay = true
+                        let observation = TokenHubWindowObservation(titleSeen: true,
+                            usedPercentText: records[percent].text, amountText: records[amount].text,
+                            progressLabel: records[usageProgress].progressLabel,
+                            progressValue: records[usageProgress].progress,
+                            resetLabelSeen: false, resetText: nil)
+                        seven = observation
+                        continue
                     }
+                    let allAmountRows = range.filter { i in
+                        records[i].role == .staticText && records[i].text.map(tokenHubAXAmountCandidate) == true
+                    }
+                    let amounts = allAmountRows.filter { records[$0].text?.contains("/") == true }
                     let progress = range.filter { i in records[i].role == .progressIndicator && records[i].progressLabel == expectedProgress }
                     let resetLabels = range.filter { i in records[i].role == .staticText && records[i].text == "重置" }
                     let resetValues = range.filter { i in
@@ -238,7 +286,7 @@ public struct TokenHubQuotaScanner {
                         let record = records[i]
                         if record.role == .staticText, let text = record.text {
                             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
-                            return !text.hasPrefix("$") && text != "额度" && text != "重置" && text != "时间" &&
+                            return !tokenHubAXAmountCandidate(text) && text != "额度" && text != "重置" && text != "时间" &&
                                 text.range(of: #"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5][0-9]$"#, options: .regularExpression) == nil
                         }
                         if record.role == .progressIndicator { return record.progressLabel != expectedProgress && record.progressLabel != "重置进度" }
@@ -275,7 +323,7 @@ public struct TokenHubQuotaScanner {
                     // 只提取其节点直接或间接位于唯一月度分组之下的金额文本。
                     let values = records.enumerated().compactMap { index, record -> String? in
                         guard record.role == .staticText, isWithinMonthly(record.node),
-                              let text = record.text, text.hasPrefix("$") else { return nil }
+                              let text = record.text, tokenHubAXAmountCandidate(text) else { return nil }
                         return text
                     }
                     if values.count > 1 { throw ScanIssue.failure(.malformedPresentField(.monthly)) }
@@ -284,7 +332,8 @@ public struct TokenHubQuotaScanner {
                 return TokenHubQuotaPass(rootIdentity: selected, quotaGroupCount: quotaGroups,
                     fiveHourMarkerSeen: fiveMarkers > 0 || fiveProgressMarkers > 0, fiveHour: five,
                     sevenDayMarkerSeen: sevenMarkers > 0 || sevenProgressMarkers > 0, sevenDay: seven,
-                    monthlyContainerCount: monthlyGroups.count, monthly: monthly)
+                    monthlyContainerCount: monthlyGroups.count, monthly: monthly,
+                    splitSevenDay: splitSevenDay)
             }
             let first = try readPass()
             let second = try readPass()
@@ -309,6 +358,15 @@ public struct TokenHubQuotaScanner {
 }
 
 private struct ScanIssue: Error { let failure: TokenHubQuotaFailure; static func failure(_ f: TokenHubQuotaFailure) -> Self { Self(failure: f) } }
+
+private func tokenHubAXAmountCandidate(_ text: String) -> Bool {
+    if text.hasPrefix("$") { return true }
+    let leading = text.prefix(while: { $0.isWhitespace })
+    guard leading.count < text.count else { return false }
+    let start = text.index(text.startIndex, offsetBy: leading.count)
+    return text[start] == "🪙"
+}
+
 private func status(for failure: TokenHubQuotaFailure) -> TokenHubQuotaStatus {
     switch failure {
     case .permissionMissing: .permissionRequired

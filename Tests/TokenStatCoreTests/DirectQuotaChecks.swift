@@ -5,6 +5,20 @@ import SQLite3
 import Darwin
 import os
 
+private final class CallbackHeadersOnlyURLProtocol: URLProtocol {
+    static let stopped = DispatchSemaphore(value: 0)
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "callback-fixture.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "text/html"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        // Deliberately omit didLoad/didFinishLoading; the client must not
+        // buffer or wait for an unused callback body.
+    }
+    override func stopLoading() { Self.stopped.signal() }
+}
+
 private final class DirectQuotaCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var callbacks = 0
@@ -46,6 +60,32 @@ private struct DirectQuotaClock: Sendable {
 
 extension CoreChecks {
     static func directQuotaChecks() throws {
+        let callbackConfig = URLSessionConfiguration.ephemeral
+        callbackConfig.protocolClasses = [CallbackHeadersOnlyURLProtocol.self]
+        let callbackDone = DispatchSemaphore(value: 0)
+        let callbackOutcome = DirectQuotaOutcomeBox<String>()
+        let callbackTask = Task {
+            defer { callbackDone.signal() }
+            do {
+                let location = try await TokenHubDirectQuotaClient.fetchCallbackLocation(
+                    url: URL(string: "http://callback-fixture.invalid/callback")!,
+                    configuration: callbackConfig)
+                callbackOutcome.setSuccess(location)
+            } catch {
+                callbackOutcome.setFailure(error)
+            }
+        }
+        let callbackCompleted = callbackDone.wait(timeout: .now() + 2) == .success
+        check(callbackCompleted, "headers-only callback fixture completes without consuming a body")
+        if !callbackCompleted { callbackTask.cancel() }
+        if case .failure(.redirectMissing) = callbackOutcome.get() {
+            check(true, "headers-only callback without Location reports redirectMissing")
+        } else {
+            check(false, "headers-only callback without Location reports redirectMissing")
+        }
+        check(CallbackHeadersOnlyURLProtocol.stopped.wait(timeout: .now() + 2) == .success,
+              "callback session cancellation reaches the URLProtocol fixture")
+
         try directSubscriptionSourceChecks()
         try directRetryAfterChecks()
 #if TOKENSTAT_BP38_C01
@@ -125,6 +165,22 @@ extension CoreChecks {
         let unknown = json(#"{"data":{"currency":"USD","windows":[{"kind":"mystery","quota_amount":10,"used_amount":1}]}}"#)
         do { _ = try TokenHubDirectQuotaDecoder.decode(unknown, identity: identity, now: now); check(false, "unrecognized direct windows reject") }
         catch let error as TokenHubDirectQuotaFailure { check(error == .noRecognizedWindows, "unrecognized direct windows do not become five-hour quota") }
+
+        let malformedQuotaFixtures = [
+            #"{"data":{"currency":"USD","windows":[{"kind":"five_hours","quota_amount":true,"used_amount":1}]}}"#,
+            #"{"data":{"currency":"USD","windows":[{"kind":"five_hours","quota_amount":10,"used_amount":null}]}}"#,
+            #"{"data":{"currency":"USD","windows":[{"kind":"five_hours","quota_amount":"NaN","used_amount":"1"}]}}"#,
+            #"{"data":{"currency":"USD","windows":[{"kind":"five_hours","quota_amount":10,"used_amount":-1}]}}"#,
+            #"{"data":{"currency":"USD","windows":[{"kind":"five_hours","quota_amount":10,"used_amount":1,"violated":"false"}]}}"#
+        ]
+        for (index, fixture) in malformedQuotaFixtures.enumerated() {
+            do {
+                _ = try TokenHubDirectQuotaDecoder.decode(Data(fixture.utf8), identity: identity, now: now)
+                check(false, "malformed direct quota fixture \(index) rejects")
+            } catch let error as TokenHubDirectQuotaFailure {
+                check(error == .malformedResponse, "malformed direct quota fixture \(index) is typed")
+            }
+        }
 
         let monthly = json(#"{"data":{"currency":"USD","windows":[{"kind":"monthly","quota_amount":100,"used_amount":12.5}]}}"#)
         let monthlyDecoded = try TokenHubDirectQuotaDecoder.decode(monthly, identity: identity, now: now)

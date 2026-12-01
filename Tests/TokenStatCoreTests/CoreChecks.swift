@@ -41,9 +41,13 @@ import TokenStatCore
             "legal SSE input continues after an oversized line")
         var stuck = StreamParser(format: .sse)
         _ = try stuck.feed(Data(repeating: 0x62, count: 2_097_153))
+        let noDelimiter = try stuck.feed(Data("data: {\"d\":4}".utf8))
+        check(noDelimiter.isEmpty, "an oversized unfinished line cannot recover without a delimiter")
+        let discardedEventEnd = try stuck.feed(Data("\n\n".utf8))
+        check(discardedEventEnd.isEmpty, "a delimiter ends the discarded event without delivery")
         let recovered = try stuck.feed(Data("data: {\"d\":4}\n\n".utf8))
         check(recovered.count == 1 && String(decoding: recovered[0], as: UTF8.self) == "{\"d\":4}",
-            "an oversized unfinished buffer does not stick the parser")
+            "legal SSE input recovers only after the discarded event delimiter")
         var ndjsonOversized = StreamParser(format: .ndjson)
         let ndjsonBatch = Data("{\"a\":1}\n".utf8) + huge + Data("\n{\"b\":2}\n".utf8)
         let ndjsonKept = try ndjsonOversized.feed(ndjsonBatch)
@@ -63,6 +67,119 @@ import TokenStatCore
             "EOF flushes a truncated final SSE event exactly once")
         let repeatedEOF = try malformed.feed(Data(), eof: true)
         check(repeatedEOF.isEmpty, "repeated EOF does not duplicate a frame")
+
+        // STREAM-R2 contract: BOM is stripped only at absolute SSE byte zero;
+        // every small split/bytewise feed must preserve UTF-8 and framing.
+        let bomSource = Data("\u{FEFF}data: {\"split\":\"é\"}\r\n\r\n".utf8)
+        for split in 0...bomSource.count {
+            var bom = StreamParser(format: .sse)
+            let a = try bom.feed(bomSource.prefix(split))
+            let b = try bom.feed(bomSource.dropFirst(split))
+            check((a + b).map { String(decoding: $0, as: UTF8.self) } == ["{\"split\":\"é\"}"], "SSE split BOM and CRLF split \(split)")
+        }
+        var bytewiseBOM = StreamParser(format: .sse); var bytewiseFrames: [Data] = []
+        for byte in bomSource { bytewiseFrames += try bytewiseBOM.feed(Data([byte])) }
+        check(bytewiseFrames == [Data("{\"split\":\"é\"}".utf8)], "SSE bytewise BOM UTF8 CRLF")
+        for partialBOM in [Data([0xEF]), Data([0xEF, 0xBB])] {
+            var incompleteBOM = StreamParser(format: .sse)
+            let eofFrames = try incompleteBOM.feed(partialBOM, eof: true)
+            check(eofFrames.isEmpty, "partial SSE BOM at EOF emits no frame")
+            let repeatedBOMEOF = try incompleteBOM.feed(Data(), eof: true)
+            check(repeatedBOMEOF.isEmpty, "repeated EOF after partial SSE BOM emits no frame")
+        }
+        for (label, input, expected) in [("lone CR", "data: a\r\rdata: b\r\r", ["a", "b"]), ("mixed", "data: a\r\ndata: b\ndata: c\r\n\r\n", ["a\nb\nc"])] {
+            var framing = StreamParser(format: .sse)
+            let got = try framing.feed(Data(input.utf8)).map { String(decoding: $0, as: UTF8.self) }
+            check(got == expected, "SSE \(label) delimiters")
+        }
+        var repeatedBOM = StreamParser(format: .sse)
+        let repeated = try repeatedBOM.feed(Data("\u{FEFF}\u{FEFF}data: x\n\n".utf8))
+        check(repeated.isEmpty, "repeated leading BOM is not stripped twice")
+        var midBOM = StreamParser(format: .sse)
+        let mid = try midBOM.feed(Data("data: \u{FEFF}x\n\n".utf8))
+        check(mid == [Data("\u{FEFF}x".utf8)], "mid-stream BOM is ordinary content")
+        var ndjsonBOM = StreamParser(format: .ndjson)
+        let ndjsonBOMFrames = try ndjsonBOM.feed(Data("\u{FEFF}{\"x\":1}\r\n".utf8))
+        check(ndjsonBOMFrames == [Data("\u{FEFF}{\"x\":1}".utf8)], "NDJSON retains BOM and optional CR")
+
+        // Inclusive physical-line and assembled-event caps. The event cap
+        // includes inserted LF bytes, including an empty data line.
+        let cap = 2_097_152
+        var exactLine = StreamParser(format: .sse)
+        let exactLineOut = try exactLine.feed(Data("data: ".utf8) + Data(repeating: 97, count: cap - 6) + Data("\n\n".utf8))
+        check(exactLineOut.count == 1 && exactLineOut[0].count == cap - 6, "exact physical line cap accepted")
+        var plusLine = StreamParser(format: .sse)
+        let plusLineOut = try plusLine.feed(Data("data: ".utf8) + Data(repeating: 97, count: cap - 5) + Data("\n\n".utf8))
+        check(plusLineOut.isEmpty, "physical line cap plus one rejected")
+        var exactEvent = StreamParser(format: .sse)
+        let firstPayload = Data(repeating: 98, count: cap - 8)
+        let exactEventOut = try exactEvent.feed(Data("data: ".utf8) + firstPayload + Data("\ndata: \ndata: ".utf8) + Data(repeating: 100, count: 6) + Data("\n\n".utf8))
+        check(exactEventOut.count == 1 && exactEventOut[0].count == cap, "exact assembled event cap with inserted LF accepted")
+        var plusEvent = StreamParser(format: .sse)
+        let plusEventOut = try plusEvent.feed(Data("data: ".utf8) + firstPayload + Data("\ndata: \ndata: ".utf8) + Data(repeating: 100, count: 7) + Data("\n\n".utf8))
+        check(plusEventOut.isEmpty, "assembled event cap plus one rejected")
+        var emptyRows = StreamParser(format: .sse)
+        let emptyBatch = Data("data: x\ndata:\ndata:\ndata:\n\n".utf8)
+        let emptyRowsOut = try emptyRows.feed(emptyBatch)
+        check(emptyRowsOut == [Data("x\n\n\n".utf8)], "repeated empty data rows account for inserted LF bytes")
+        var eventOverflow = StreamParser(format: .sse)
+        _ = try eventOverflow.feed(Data("data: ".utf8) + Data(repeating: 101, count: cap - 6)
+            + Data("\ndata: \ndata: 12345\ndata: xx\n".utf8))
+        let sameEventSuffix = try eventOverflow.feed(Data("data: valid-looking\n\n".utf8))
+        check(sameEventSuffix.isEmpty, "a same-event data suffix cannot recover an oversized event")
+        let eventRecovered = try eventOverflow.feed(Data("data: event-recovered\n\n".utf8))
+        check(eventRecovered == [Data("event-recovered".utf8)], "a real blank delimiter recovers after an oversized event")
+        var discard = StreamParser(format: .sse)
+        _ = try discard.feed(Data("data: ".utf8) + Data(repeating: 99, count: cap + 1))
+        var eofDiscard = StreamParser(format: .sse)
+        _ = try eofDiscard.feed(Data("data: ".utf8) + Data(repeating: 102, count: cap + 1))
+        let unfinishedDiscardEOF = try eofDiscard.feed(Data(), eof: true)
+        check(unfinishedDiscardEOF.isEmpty, "EOF cannot resurrect an unfinished discarded line")
+        let unfinishedDiscardRepeatedEOF = try eofDiscard.feed(Data(), eof: true)
+        check(unfinishedDiscardRepeatedEOF.isEmpty, "repeated EOF cannot resurrect an unfinished discarded line")
+        let suffix = try discard.feed(Data("data: valid-looking\n\n".utf8))
+        check(suffix.isEmpty, "data-looking suffix cannot recover discarded line")
+        let discardEOF = try discard.feed(Data(), eof: true)
+        check(discardEOF.isEmpty, "EOF cannot resurrect discarded line")
+        let discardRepeatedEOF = try discard.feed(Data(), eof: true)
+        check(discardRepeatedEOF.isEmpty, "repeated EOF cannot resurrect discarded line")
+        let recoveredAfterSeparator = try discard.feed(Data("data: recovered\n\n".utf8))
+        check(recoveredAfterSeparator.map { String(decoding: $0, as: UTF8.self) } == ["recovered"], "real blank delimiter recovers")
+
+        var ndjsonExact = StreamParser(format: .ndjson)
+        let ndjsonExactOut = try ndjsonExact.feed(Data(repeating: 120, count: cap) + Data("\n".utf8))
+        check(ndjsonExactOut.count == 1 && ndjsonExactOut[0].count == cap, "NDJSON exact physical cap accepted")
+        var ndjsonPlus = StreamParser(format: .ndjson)
+        let ndjsonPlusOut = try ndjsonPlus.feed(Data(repeating: 120, count: cap + 1) + Data("\n".utf8))
+        check(ndjsonPlusOut.isEmpty, "NDJSON physical cap plus one rejected")
+        var ndjsonExactCRLF = StreamParser(format: .ndjson)
+        _ = try ndjsonExactCRLF.feed(Data(repeating: 121, count: cap) + Data([13]))
+        let ndjsonExactCRLFOut = try ndjsonExactCRLF.feed(Data([10]))
+        check(ndjsonExactCRLFOut == [Data(repeating: 121, count: cap)],
+              "NDJSON exact cap excludes a CRLF delimiter split across callbacks")
+        var ndjsonEOFCR = StreamParser(format: .ndjson)
+        let ndjsonEOFCRFrames = try ndjsonEOFCR.feed(Data("tail\r".utf8), eof: true)
+        check(ndjsonEOFCRFrames == [Data("tail\r".utf8)], "NDJSON EOF preserves a literal trailing CR")
+        var ndjsonPlusEOFCR = StreamParser(format: .ndjson)
+        let ndjsonPlusEOFCRFrames = try ndjsonPlusEOFCR.feed(Data(repeating: 122, count: cap) + Data([13]), eof: true)
+        check(ndjsonPlusEOFCRFrames.isEmpty, "NDJSON cap plus literal EOF CR is rejected")
+        var ndjsonInternalCR = StreamParser(format: .ndjson)
+        let ndjsonInternalCROut = try ndjsonInternalCR.feed(Data("left\rright\n".utf8))
+        check(ndjsonInternalCROut == [Data("left\rright".utf8)], "NDJSON preserves an internal CR")
+        var ndjsonOrdinaryCRLF = StreamParser(format: .ndjson)
+        let ndjsonOrdinaryCRLFOut = try ndjsonOrdinaryCRLF.feed(Data("ordinary\r\n".utf8))
+        check(ndjsonOrdinaryCRLFOut == [Data("ordinary".utf8)], "NDJSON CRLF removes only its delimiter CR")
+
+        // Ollama terminal/count/TPS semantics require JSON Boolean true.
+        for done in ["false", "0", "1", "\"true\"", "null", "missing"] {
+            let field = done == "missing" ? "" : "\"done\":\(done),"
+            let obs = try UsageDecoder.decode(json("{\(field)\"message\":{\"content\":\"kept\"},\"prompt_eval_count\":2,\"eval_count\":3,\"prompt_eval_duration\":1000000000,\"eval_duration\":1000000000}"), streaming: true)
+            check(!obs.terminal && obs.output == "kept" && obs.usage == nil
+                && obs.serverInputTPS == nil && obs.serverOutputTPS == nil,
+                  "Ollama done \(done) preserves content without authority")
+        }
+        let doneTrue = try UsageDecoder.decode(json("{\"done\":true,\"prompt_eval_count\":2,\"eval_count\":3,\"prompt_eval_duration\":1000000000,\"eval_duration\":1000000000}"), streaming: true)
+        check(doneTrue.terminal && doneTrue.usage == TokenUsage(input: 2, output: 3) && doneTrue.serverInputTPS == 2 && doneTrue.serverOutputTPS == 3, "Ollama Boolean true is authoritative")
 
         var ndjsonMalformed = StreamParser(format: .ndjson)
         let ndjsonTrailing = try ndjsonMalformed.feed(json("\nnot-json\n{\"ok\":true}"), eof: true)
@@ -127,9 +244,20 @@ import TokenStatCore
         }
         let tool = try UsageDecoder.decode(json("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{}\"}}]}}]}"), streaming: true)
         check(tool.output == "{}", "tool call deltas counted")
+        let responsesDelta = try UsageDecoder.decode(json("{\"type\":\"response.output_text.delta\",\"delta\":\"stream delta\"}"), streaming: true)
+        check(responsesDelta.output == "stream delta" && !responsesDelta.terminal && !responsesDelta.failed,
+              "Responses streaming delta preserves output without completion")
+        for status in ["failed", "incomplete"] {
+            let nonStreamingResponse = try UsageDecoder.decode(json("{\"output\":[{\"content\":[{\"text\":\"text\"}],\"arguments\":\" args\"}],\"status\":\"\(status)\",\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":5}}"), streaming: false)
+            check(nonStreamingResponse.output == "text args" && nonStreamingResponse.failed
+                && !nonStreamingResponse.terminal && nonStreamingResponse.usage == TokenUsage(input: 4, output: 5),
+                  "nonstreaming Responses \(status) preserves output and exact usage")
+        }
         let nilError = try UsageDecoder.decode(json("{\"error\":null,\"choices\":[{\"message\":{\"content\":\"OK\"}}]}"), streaming: false)
         check(!nilError.failed, "null error field is not a failure")
         check(TokenEstimator.units("hello你好") == TokenEstimator.units("he") + TokenEstimator.units("llo你") + TokenEstimator.units("好"), "estimate independent of chunk boundaries")
+        let supportedMessageUnits = TokenEstimator.input(["messages": [["content": "abcd", "unsupported": 7] as [String: Any]]])
+        check(supportedMessageUnits == 1, "unsupported message scalars contribute zero estimate units")
         var config = AppConfiguration(); config.inputPrice = 1; config.outputPrice = 2
         let engine = MetricsEngine()
         let a = engine.begin(model: "m", input: 30, config: config, now: 10)

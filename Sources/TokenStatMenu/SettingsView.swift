@@ -52,7 +52,7 @@ import SwiftUI
                             .foregroundStyle(.secondary)
                     }
                 }
-                .font(.caption)
+                .font(.callout)
             }
             .accessibilityLabel("Seasun Token Hub")
 
@@ -81,7 +81,7 @@ import SwiftUI
                     if draft.tokenHubCompatibilityReadEnabled {
                         if !model.tokenHubQuotaIsDirect {
                             Text(model.tokenHubQuotaStatusText)
-                                .font(.caption).foregroundStyle(.secondary)
+                                .foregroundStyle(.secondary)
                                 .accessibilityElement(children: .ignore)
                                 .accessibilityIdentifier("token-hub-quota-status")
                                 .accessibilityLabel(model.tokenHubQuotaStatusText)
@@ -104,7 +104,7 @@ import SwiftUI
                         .accessibilityLabel("重新加载偏好")
                     }
                     if !model.message.isEmpty {
-                        Text(model.message).font(.caption).foregroundStyle(.secondary)
+                        Text(model.message).foregroundStyle(.secondary)
                     }
                 }
                 .font(.callout)
@@ -124,7 +124,7 @@ import SwiftUI
                 .accessibilityLabel("检查更新")
                 .accessibilityHint("打开官方发布页面")
             }
-            .font(.caption)
+            .font(.callout)
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 12)

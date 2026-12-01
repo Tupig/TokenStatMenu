@@ -99,7 +99,7 @@ final class WidgetEntryViewTests: XCTestCase {
         let snapshot = try WidgetSnapshotCodec.decode(Data(payload.utf8), now: now)
         for dark in [false, true] {
             let rendered = try await render(
-                WidgetEntry(date: now, snapshot: snapshot, channelAvailable: true), dark: dark)
+                WidgetEntry(date: now, snapshot: snapshot, channelAvailable: true), dark: dark, wallClock: { now })
             XCTAssertTrue(rendered.labels.contains("不限额"), rendered.labels)
             XCTAssertTrue(rendered.labels.contains("5小时"), rendered.text)
             XCTAssertTrue(rendered.labels.contains("已超限"), rendered.labels)
@@ -109,8 +109,7 @@ final class WidgetEntryViewTests: XCTestCase {
     }
 
     func testActualWidgetRendersCurrentUnknownExpiredResetAndUnavailableStates() async throws {
-        // 产品取 max(entry.date, Date.now)；提前一小时的条目时间让本组
-        // 慢速图像识别期间仍按同一逻辑时钟验证，不修改产品时钟策略。
+        // 渲染夹具显式冻结墙钟；评估日期仍保留计划条目边界。
         let now = Date().addingTimeInterval(3600)
         func snapshot(observed: Date, reset: Date, sevenReset: Date? = nil,
                       state: WidgetQuotaSnapshot.HubState = .ready) -> WidgetQuotaSnapshot {
@@ -136,26 +135,26 @@ final class WidgetEntryViewTests: XCTestCase {
             for old in ["87.66", "43.22", "1,234.56", "3张"] { XCTAssertFalse(text.contains(old), text) }
         }
         for dark in [false, true] {
-            let live = try await render(.init(date: now, snapshot: current, channelAvailable: true), dark: dark)
+            let live = try await render(.init(date: now, snapshot: current, channelAvailable: true), dark: dark, wallClock: { now })
             assertLabels(live)
             XCTAssertTrue(live.labels.contains("5小时"), live.text)
             XCTAssertTrue(live.text.contains("87.66%"), live.text)
             XCTAssertTrue(live.text.contains("43.22%"), live.text)
             XCTAssertTrue(live.text.contains("1,234.56"), live.text)
             XCTAssertTrue(live.text.contains("3张"), live.text)
-            let stale = try await render(.init(date: now, snapshot: expired, channelAvailable: true), dark: dark, needsUnknown: true)
+            let stale = try await render(.init(date: now, snapshot: expired, channelAvailable: true), dark: dark, needsUnknown: true, wallClock: { now })
             XCTAssertTrue(stale.labels.contains("未知"), stale.text)
             assertLabels(stale)
             XCTAssertFalse(stale.labels.contains("5小时"), stale.text)
             assertNoOldValues(stale)
-            let resetText = try await render(.init(date: now, snapshot: reset, channelAvailable: true), dark: dark)
+            let resetText = try await render(.init(date: now, snapshot: reset, channelAvailable: true), dark: dark, wallClock: { now })
             XCTAssertFalse(resetText.text.contains("87.66"), resetText.text)
             XCTAssertTrue(resetText.text.contains("43.22%"), resetText.text)
             assertLabels(resetText)
             XCTAssertFalse(resetText.labels.contains("5小时"), resetText.text)
             XCTAssertTrue(resetText.text.contains("1,234.56") && resetText.text.contains("3张"), resetText.text)
             let sevenExpired = snapshot(observed: now, reset: now.addingTimeInterval(600), sevenReset: now.addingTimeInterval(-1))
-            let reverse = try await render(.init(date: now, snapshot: sevenExpired, channelAvailable: true), dark: dark, needsUnknown: true)
+            let reverse = try await render(.init(date: now, snapshot: sevenExpired, channelAvailable: true), dark: dark, needsUnknown: true, wallClock: { now })
             assertLabels(reverse)
             XCTAssertTrue(reverse.labels.contains("5小时"), reverse.text)
             XCTAssertTrue(reverse.text.contains("87.66%") && reverse.labels.contains("未知"), reverse.text)
@@ -165,7 +164,7 @@ final class WidgetEntryViewTests: XCTestCase {
                 let partial = WidgetQuotaSnapshot(writtenAt: now, observedAt: now, validUntil: now.addingTimeInterval(120),
                     hubSource: .direct, hubState: .ready, fiveHour: nil, sevenDay: current.sevenDay,
                     monthly: nil, local: nil, resetVoucherCount: vouchers)
-                let text = try await render(.init(date: now, snapshot: partial, channelAvailable: true), dark: dark, needsUnknown: true)
+                let text = try await render(.init(date: now, snapshot: partial, channelAvailable: true), dark: dark, needsUnknown: true, wallClock: { now })
                 assertLabels(text)
                 XCTAssertFalse(text.labels.contains("5小时"), text.text)
                 XCTAssertTrue(text.text.contains("43.22%") && text.labels.contains("未知"), text.text)
@@ -176,17 +175,54 @@ final class WidgetEntryViewTests: XCTestCase {
                 snapshot(observed: now, reset: now.addingTimeInterval(600), state: .unavailable),
                 snapshot(observed: now.addingTimeInterval(60), reset: now.addingTimeInterval(600)),
             ] {
-                let text = try await render(.init(date: now, snapshot: invalid, channelAvailable: true), dark: dark, needsUnknown: true)
+                let text = try await render(.init(date: now, snapshot: invalid, channelAvailable: true), dark: dark, needsUnknown: true, wallClock: { now })
                 XCTAssertTrue(text.labels.contains("未知"), text.text)
                 assertLabels(text)
                 assertNoOldValues(text)
             }
-            let empty = try await render(.init(date: now, snapshot: nil, channelAvailable: true), dark: dark)
+            let empty = try await render(.init(date: now, snapshot: nil, channelAvailable: true), dark: dark, wallClock: { now })
             XCTAssertTrue(empty.labels.contains("尚未获取数据"), empty.text)
-            let unavailable = try await render(.init(date: now, snapshot: current, channelAvailable: false), dark: dark)
+            let unavailable = try await render(.init(date: now, snapshot: current, channelAvailable: false), dark: dark, wallClock: { now })
             XCTAssertTrue(unavailable.labels.contains("共享通道不可用"), unavailable.text)
             assertNoOldValues(unavailable)
         }
+    }
+
+    func testActualWidgetHidesRetainedEntryWrittenAfterWallClock() async throws {
+        let written = Date().addingTimeInterval(3600)
+        let snapshot = WidgetQuotaSnapshot(writtenAt: written, observedAt: written,
+            validUntil: written.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: .init(remainingPercent: 87.66, resetsAt: nil),
+            sevenDay: .init(remainingPercent: 43.22, resetsAt: nil),
+            monthly: nil, local: nil, resetVoucherCount: 3)
+        let entry = WidgetEntry(date: written, snapshot: snapshot, channelAvailable: true)
+
+        let result = try await render(entry, dark: false, needsUnknown: true)
+        XCTAssertTrue(result.labels.contains("未知"), result.text)
+        XCTAssertFalse(result.labels.contains("5小时"), result.text)
+        XCTAssertFalse(result.text.contains("87.66"), result.text)
+        XCTAssertFalse(result.text.contains("43.22"), result.text)
+        XCTAssertFalse(result.text.contains("3张"), result.text)
+    }
+
+    func testEvaluationDateUsesWallClockBeforeFutureSnapshotAndKeepsPlannedBoundariesAfterward() {
+        let written = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = WidgetQuotaSnapshot(writtenAt: written, observedAt: written,
+            validUntil: written.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: nil, sevenDay: nil, monthly: nil, local: nil)
+
+        XCTAssertEqual(WidgetEntryView.evaluationDate(entryDate: written.addingTimeInterval(60), snapshot: snapshot,
+                                                      wallClock: written.addingTimeInterval(-1)), written.addingTimeInterval(-1),
+                       "clock rollback must remain before writtenAt so shared freshness hides the future snapshot")
+        XCTAssertEqual(WidgetEntryView.evaluationDate(entryDate: written.addingTimeInterval(-1), snapshot: snapshot,
+                                                      wallClock: written), written,
+                       "writtenAt equality is a valid current observation")
+        XCTAssertEqual(WidgetEntryView.evaluationDate(entryDate: written.addingTimeInterval(20), snapshot: snapshot,
+                                                      wallClock: written.addingTimeInterval(40)), written.addingTimeInterval(40),
+                       "late rendering advances freshness to the real wall clock")
+        XCTAssertEqual(WidgetEntryView.evaluationDate(entryDate: written.addingTimeInterval(90), snapshot: snapshot,
+                                                      wallClock: written.addingTimeInterval(40)), written.addingTimeInterval(90),
+                       "a scheduled entry retains its reset or expiry boundary")
     }
 
     private struct RenderResult {
@@ -252,9 +288,11 @@ final class WidgetEntryViewTests: XCTestCase {
         XCTAssertEqual(calls, 0, "失败必须立即传播，不能继续补救或假通过")
     }
 
-    private func render(_ entry: WidgetEntry, dark: Bool, needsUnknown: Bool = false) async throws -> RenderResult {
+    private func render(_ entry: WidgetEntry, dark: Bool, needsUnknown: Bool = false,
+                        wallClock: (() -> Date)? = nil) async throws -> RenderResult {
         let bounds = NSRect(x: 0, y: 0, width: 164, height: 164)
-        let productView = WidgetEntryView(entry: entry)
+        let productView = wallClock.map { WidgetEntryView(entry: entry, wallClock: $0) }
+            ?? WidgetEntryView(entry: entry)
         let view = productView
             .environment(\.colorScheme, dark ? .dark : .light)
             .frame(width: bounds.width, height: bounds.height)

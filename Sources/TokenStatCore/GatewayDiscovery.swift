@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// 有意不包含任何认证字段。结果仅保存在本地 UI 内存中。
 public struct GatewayCandidate: Identifiable, Codable, Equatable {
@@ -15,10 +16,26 @@ public struct GatewayCandidate: Identifiable, Codable, Equatable {
 /// 打开 auth.json、shell 配置文件、浏览器存储、数据库或钥匙串。
 public enum GatewayDiscovery {
     public static func readCodexConfig(at url: URL, source: String) -> [GatewayCandidate] {
-        guard let file = try? FileHandle(forReadingFrom: url) else { return [] }
-        defer { try? file.close() }
-        guard let data = try? file.read(upToCount: 1_048_577), data.count <= 1_048_576,
-              let text = String(data: data, encoding: .utf8) else { return [] }
+        guard url.isFileURL else { return [] }
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return [] }
+        defer { _ = close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0, info.st_size <= 1_048_576 else { return [] }
+        var bytes = [UInt8](repeating: 0, count: 1_048_577)
+        var count = 0
+        while count < bytes.count {
+            let result = bytes.withUnsafeMutableBytes { buffer in
+                read(descriptor, buffer.baseAddress!.advanced(by: count), buffer.count - count)
+            }
+            if result == 0 { break }
+            if result < 0 { return [] }
+            count += result
+        }
+        guard count <= 1_048_576,
+              let text = String(bytes: bytes[0..<count], encoding: .utf8) else { return [] }
         return codexCandidates(text, source: source)
     }
 

@@ -1,6 +1,8 @@
 import Foundation
 import Network
 import TokenStatCore
+@testable import TokenStatCore
+import Darwin
 
 extension CoreChecks {
     static func proxyChecks() throws {
@@ -117,6 +119,93 @@ extension CoreChecks {
         let snapshot = transportEngine.snapshot()
         check(snapshot.requests == 2 && snapshot.failures == 0 && snapshot.input == 18 && snapshot.output == 8,
               "proxy accounts for authoritative totals from both JSON and completed SSE")
+
+        // Real loopback half-close against the already-running proxy. POSIX
+        // shutdown(SHUT_WR) leaves the read side open for the response.
+        func halfCloseRequest(_ body: String, expectResponse: Bool, declaredLength: Int? = nil) -> String {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            check(fd >= 0, "half-close socket created")
+            defer { close(fd) }
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = in_port_t(28766).bigEndian
+            address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+            }
+            check(connected == 0, "half-close client connects to proxy")
+            var noSigPipe: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            let request = Data("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer local-fixture\r\nContent-Type: application/json\r\nContent-Length: \(declaredLength ?? body.utf8.count)\r\n\r\n\(body)".utf8)
+            var offset = 0
+            while offset < request.count {
+                let sent = request.withUnsafeBytes { send(fd, $0.baseAddress!.advanced(by: offset), request.count - offset, 0) }
+                check(sent > 0, "half-close sends request bytes")
+                offset += sent
+            }
+            check(shutdown(fd, SHUT_WR) == 0, "client performs SHUT_WR")
+            var timeout = timeval(tv_sec: 3, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            var received = Data(); var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = recv(fd, &buffer, buffer.count, 0)
+                if count <= 0 { break }
+                received.append(buffer, count: count)
+            }
+            let response = String(decoding: received, as: UTF8.self)
+            check(expectResponse == response.hasPrefix("HTTP/1.1 200 ") && (!expectResponse || response.contains("synthetic-ok")),
+                  expectResponse ? "half-close receives complete proxy response" : "incomplete FIN receives no proxy response")
+            return response
+        }
+        let requestsBeforeHalfClose = transportEngine.snapshot()
+        let halfResponse = halfCloseRequest("{\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"fixture-half-close\"}]}", expectResponse: true)
+        if halfResponse.hasPrefix("HTTP/1.1 200 ") && halfResponse.contains("synthetic-ok") {
+            let afterHalfClose = transportEngine.snapshot()
+            check(afterHalfClose.requests == requestsBeforeHalfClose.requests + 1 &&
+                  afterHalfClose.failures == requestsBeforeHalfClose.failures &&
+                  afterHalfClose.active == 0 && afterHalfClose.last?.success == true,
+                  "successful half-close increments one request and leaves no active request")
+        }
+        let beforeIncomplete = transportEngine.snapshot().requests
+        let incomplete = halfCloseRequest("{\"stream\":false", expectResponse: false, declaredLength: 128)
+        check(incomplete.isEmpty || !incomplete.hasPrefix("HTTP/1.1 200 "), "incomplete FIN does not forward upstream")
+        check(transportEngine.snapshot().requests == beforeIncomplete, "incomplete FIN leaves upstream request count unchanged")
+
+        // Controlled Apple receive seam. This is intentionally compile-gated until
+        // ProxyServer exposes the internal classifier used by receiveRequest().
+        var errorDecoder = HTTPDecoder()
+        var errorDecoded = false
+        let errorBytes = Data("GET /health HTTP/1.1\r\nHost: fixture\r\n\r\n".utf8)
+        let syntheticError = try! ProxyServer.receiveDisposition(errorBytes, complete: true,
+            error: NWError.posix(.ECONNRESET), decode: { bytes in
+                errorDecoded = true
+                return try errorDecoder.feed(bytes)
+            })
+        if case .failed = syntheticError {} else { check(false, "receive error is classified as failed") }
+        check(!errorDecoded,
+              "receive error takes priority over simultaneous bytes")
+        var completeDecoder = HTTPDecoder()
+        let cleanBytes = Data("GET /health HTTP/1.1\r\nHost: fixture\r\n\r\n".utf8)
+        let cleanComplete = try! ProxyServer.receiveDisposition(cleanBytes, complete: true,
+            error: nil, decode: { try completeDecoder.feed($0) })
+        if case .forward(_, let observation) = cleanComplete {
+            check(!observation, "clean complete request does not observe a second disconnect")
+        } else { check(false, "clean complete request forwards") }
+        var openDecoder = HTTPDecoder()
+        let cleanOpen = try! ProxyServer.receiveDisposition(Data("GET /health HTTP/1.1\r\nHost: fixture\r\n\r\n".utf8), complete: false,
+            error: nil, decode: { try openDecoder.feed($0) })
+        if case .forward(_, let observation) = cleanOpen {
+            check(observation, "clean incomplete request keeps disconnect observation")
+        } else { check(false, "clean incomplete request forwards with observation") }
+        var partialDecoder = HTTPDecoder()
+        let cleanPartial = try! ProxyServer.receiveDisposition(Data("GET /health HTTP/1.1\r\n".utf8), complete: false,
+            error: nil, decode: { try partialDecoder.feed($0) })
+        if case .wait = cleanPartial {} else { check(false, "clean partial receive waits") }
+        var eofDecoder = HTTPDecoder()
+        let cleanEOF = try! ProxyServer.receiveDisposition(nil, complete: true,
+            error: nil, decode: { try eofDecoder.feed($0) })
+        if case .closedIncomplete = cleanEOF {} else { check(false, "clean EOF without request closes") }
     }
 
     static func gatewayChecks() throws {
@@ -169,6 +258,52 @@ extension CoreChecks {
         try text.write(to: file, atomically: true, encoding: .utf8)
         let disk = GatewayDiscovery.readCodexConfig(at: file, source: "fixture")
         check(disk.count == 2, "bounded local file discovery")
+        let originalBytes = try Data(contentsOf: file)
+        let link = directory.appendingPathComponent("config-link.toml")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let linked = GatewayDiscovery.readCodexConfig(at: link, source: "fixture")
+        let unchanged = try Data(contentsOf: file) == originalBytes
+        check(linked.count == 2 && unchanged,
+              "plain symlink read preserves source bytes")
+        let exact = directory.appendingPathComponent("exact.toml")
+        let prefix = Data("[model_providers.exact]\nbase_url = \"http://127.0.0.1/v1\"\n".utf8)
+        var exactBytes = Data(prefix)
+        exactBytes.append(Data(repeating: 0x23, count: 1_048_576 - prefix.count))
+        try exactBytes.write(to: exact)
+        check(GatewayDiscovery.readCodexConfig(at: exact, source: "fixture").count == 1,
+              "exactly 1 MiB valid UTF-8 config is accepted")
+        let invalid = directory.appendingPathComponent("invalid.toml")
+        try Data([0x5b, 0x78, 0x5d, 0xff, 0xfe]).write(to: invalid)
+        check(GatewayDiscovery.readCodexConfig(at: invalid, source: "fixture").isEmpty,
+              "invalid UTF-8 config is refused")
+        let directoryInput = directory.appendingPathComponent("config-directory")
+        try FileManager.default.createDirectory(at: directoryInput, withIntermediateDirectories: false)
+        check(GatewayDiscovery.readCodexConfig(at: directoryInput, source: "fixture").isEmpty,
+              "directory input is refused")
+        let dangling = directory.appendingPathComponent("dangling.toml")
+        try FileManager.default.createSymbolicLink(atPath: dangling.path, withDestinationPath: directory.appendingPathComponent("missing.toml").path)
+        check(GatewayDiscovery.readCodexConfig(at: dangling, source: "fixture").isEmpty,
+              "dangling symlink is refused")
+        let nonFileURL = URL(string: "https://example.invalid/config.toml")!
+        check(!nonFileURL.isFileURL && GatewayDiscovery.readCodexConfig(at: nonFileURL, source: "fixture").isEmpty,
+              "non-file URL is refused without outbound request")
+        let fifo = directory.appendingPathComponent("config.fifo")
+        check(mkfifo(fifo.path, 0o600) == 0, "FIFO fixture is created")
+        check(GatewayDiscovery.readCodexConfig(at: fifo, source: "fixture").isEmpty,
+              "FIFO input is refused without blocking")
+        var fifoStat = stat()
+        check(lstat(fifo.path, &fifoStat) == 0 && (fifoStat.st_mode & S_IFMT) == S_IFIFO,
+              "FIFO fixture remains a FIFO after refusal")
+        let fifoLink = directory.appendingPathComponent("config-fifo-link")
+        try FileManager.default.createSymbolicLink(atPath: fifoLink.path, withDestinationPath: fifo.path)
+        check(GatewayDiscovery.readCodexConfig(at: fifoLink, source: "fixture").isEmpty,
+              "symlink to FIFO is refused without blocking")
+        var fifoLinkStat = stat()
+        check(lstat(fifoLink.path, &fifoLinkStat) == 0 && (fifoLinkStat.st_mode & S_IFMT) == S_IFLNK,
+              "FIFO symlink remains a symlink after refusal")
+        let fifoDestination = try FileManager.default.destinationOfSymbolicLink(atPath: fifoLink.path)
+        check(fifoDestination == fifo.path,
+              "FIFO symlink destination remains unchanged")
         try String(repeating: "a", count: 1_048_577).write(to: file, atomically: true, encoding: .utf8)
         check(GatewayDiscovery.readCodexConfig(at: file, source: "fixture").isEmpty, "oversized discovery file refused")
     }

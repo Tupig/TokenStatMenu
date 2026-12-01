@@ -319,6 +319,8 @@ private final class HubRecordingReader: TokenHubBoundedTreeReading {
     private(set) var readTextCharacterCount = 0
     private var paddingPass = 0
     private var paddingValues: [Int: (String, String)] = [:]
+    private var splitPaddingPasses: [Int: Int] = [:]
+    private var splitPaddingValues: [Int: (String, String)] = [:]
     let selected = CoreChecks.hubIdentity
     let targetList: [TokenHubIdentity]
 
@@ -366,11 +368,20 @@ private final class HubRecordingReader: TokenHubBoundedTreeReading {
         events.append(.staticText(node))
         if !quotaGroupWasIdentified { valueReadsBeforeQuotaGroup = true }
         if node == 3 { paddingPass += 1 }
+        if let pair = splitPaddingValues[node] {
+            let pass = splitPaddingPasses[node, default: 0]
+            splitPaddingPasses[node] = pass + 1
+            return pass == 0 ? pair.0 : pair.1
+        }
         let value: String?
         if let pair = paddingValues[node] { value = paddingPass <= 1 ? pair.0 : pair.1 }
         else { value = nodes[node]?.text }
         readTextCharacterCount += value?.count ?? 0
         return value
+    }
+
+    func setSplitDrift(node: Int, first: String, second: String) {
+        splitPaddingValues[node] = (first, second)
     }
     func progressLabel(of node: Int, timeout: TimeInterval) throws -> String? {
         try enforce(timeout)
@@ -404,6 +415,12 @@ private final class HubRecordingReader: TokenHubBoundedTreeReading {
         tree[91] = HubFixtureNode(role: .button, identity: id, children: [92])
         tree[92] = HubFixtureNode(role: .secureText, identity: id, text: "must-never-be-read")
         return HubRecordingReader(nodes: tree)
+    }
+
+    static func validCoin() -> HubRecordingReader {
+        let reader = valid()
+        reader.nodes[4]?.text = "🪙 3.75 / 10.00"
+        return reader
     }
 
     func addUnrelatedGroups(_ childCounts: [Int]) {
@@ -479,11 +496,11 @@ private final class HubRecordingReader: TokenHubBoundedTreeReading {
         quotaGroup.children.append(groupID); nodes[2] = quotaGroup
     }
 
-    func addSevenDayWindow(reset: String? = "03-01 01:00") {
+    func addSevenDayWindow(reset: String? = "03-01 01:00", amount: String = "$4.00 / $10.00") {
         var quotaGroup = nodes[2]!
         let values: [(Int, HubFixtureNode)] = [
             (110, HubFixtureNode(role: .staticText, identity: selected, text: "7 天限额 已使用 40%")),
-            (111, HubFixtureNode(role: .staticText, identity: selected, text: "$4.00 / $10.00")),
+            (111, HubFixtureNode(role: .staticText, identity: selected, text: amount)),
             (112, HubFixtureNode(role: .staticText, identity: selected, text: "额度")),
             (113, HubFixtureNode(role: .progressIndicator, identity: selected,
                 progressLabel: "7 天限额已用比例", progress: Decimal(40))),
@@ -493,6 +510,30 @@ private final class HubRecordingReader: TokenHubBoundedTreeReading {
         ]
         for (id, node) in values { nodes[id] = node; quotaGroup.children.append(id) }
         nodes[2] = quotaGroup
+    }
+
+    // AX7 rev4 graph: title, standalone percent, and 已用 share one parent;
+    // usage and reset-progress share another; countdown is a sibling branch.
+    func addSplitSevenDayRev4(countdown: String = "123 秒后刷新",
+                              percent: String = "40%",
+                              amount: String = "🪙 4.00 / 10.00",
+                              title: String = "7 天限额",
+                              progressLabel: String = "7 天限额已用比例") {
+        var quota = nodes[2]!
+        nodes[120] = HubFixtureNode(role: .group, identity: selected, children: [110, 140, 112, 113, 130])
+        nodes[110] = HubFixtureNode(role: .staticText, identity: selected, text: title)
+        nodes[112] = HubFixtureNode(role: .staticText, identity: selected, text: percent)
+        nodes[113] = HubFixtureNode(role: .staticText, identity: selected, text: "已用")
+        nodes[130] = HubFixtureNode(role: .group, identity: selected, children: [115, 116, 117])
+        nodes[115] = HubFixtureNode(role: .staticText, identity: selected, text: amount)
+        nodes[116] = HubFixtureNode(role: .progressIndicator, identity: selected,
+            progressLabel: progressLabel, progress: Decimal(40))
+        nodes[117] = HubFixtureNode(role: .progressIndicator, identity: selected,
+            progressLabel: "重置进度", progress: Decimal(99))
+        nodes[140] = HubFixtureNode(role: .group, identity: selected, children: [111])
+        nodes[111] = HubFixtureNode(role: .staticText, identity: selected, text: countdown)
+        quota.children.append(120)
+        nodes[2] = quota
     }
 }
 
@@ -513,6 +554,93 @@ extension CoreChecks {
               "two passes read six supported static-text fields, including the decorative quota label")
         check(reader.events.filter { if case .progressValue = $0 { return true }; return false }.count == 2,
               "two passes read the approved progress value only")
+
+        let coinReader = HubRecordingReader.validCoin()
+        let coinResult = TokenHubQuotaScanner().scan(using: coinReader,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 13)
+        check(coinResult.status == .connected && coinResult.snapshot?.fiveHour?.sourceSymbol == "🪙"
+              && coinResult.snapshot?.fiveHour?.usedAmount == Decimal(string: "3.75")
+              && coinResult.snapshot?.fiveHour?.resetDisplay == "02-29 23:59",
+              "scanner accepts the allowlisted coin unit in the 5-hour window")
+
+        let coinSevenReader = HubRecordingReader.valid()
+        coinSevenReader.addSevenDayWindow(reset: "04-02 02:00", amount: "🪙 4.00 / 10.00")
+        let coinSevenResult = TokenHubQuotaScanner().scan(using: coinSevenReader,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 14)
+        check(coinSevenResult.status == .connected && coinSevenResult.snapshot?.fiveHour?.sourceSymbol == "$"
+              && coinSevenResult.snapshot?.sevenDay?.sourceSymbol == "🪙"
+              && coinSevenResult.snapshot?.sevenDay?.usedAmount == Decimal(4)
+              && coinSevenResult.snapshot?.fiveHour?.resetDisplay == "02-29 23:59"
+              && coinSevenResult.snapshot?.sevenDay?.resetDisplay == "04-02 02:00",
+              "scanner accepts the allowlisted coin unit in the 7-day window")
+
+        let monthlyCoinReader = HubRecordingReader.valid()
+        monthlyCoinReader.addMonthlyGroup(amounts: ["  🪙 12.34"])
+        let monthlyCoinResult = TokenHubQuotaScanner().scan(using: monthlyCoinReader,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 15)
+        check(monthlyCoinResult.status == .connected && monthlyCoinResult.snapshot?.monthly?.sourceSymbol == "🪙"
+              && monthlyCoinResult.snapshot?.monthly?.usedAmount == Decimal(string: "12.34"),
+              "scanner accepts the allowlisted coin unit in the monthly branch")
+
+        let dollarTraceReader = HubRecordingReader.valid()
+        _ = TokenHubQuotaScanner().scan(using: dollarTraceReader,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 17)
+        check(coinReader.events == dollarTraceReader.events,
+              "coin and dollar 5-hour fixtures use the same bounded AX read trace")
+
+        for amount in ["¥3.75 / $10.00", "积分 3.75 / 10.00", "🪙🪙 3.75 / 10.00",
+                       "＄3.75 / $10.00", "$3.75 / 🪙10.00"] {
+            let invalidReader = HubRecordingReader.valid()
+            invalidReader.nodes[4]?.text = amount
+            let invalidResult = TokenHubQuotaScanner().scan(using: invalidReader,
+                now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+                permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 16)
+            check(invalidResult.snapshot == nil,
+                  "scanner rejects non-allowlisted or repeated unit marker: \(amount)")
+        }
+        let leadingCoinReader = HubRecordingReader.valid()
+        leadingCoinReader.nodes[4]?.text = "  🪙 3.75 / 10.00"
+        let leadingCoinResult = TokenHubQuotaScanner().scan(using: leadingCoinReader,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 18)
+        check(leadingCoinResult.snapshot?.fiveHour?.sourceSymbol == "🪙",
+              "scanner accepts ASCII leading whitespace before a coin window")
+
+        let mixedMarkerReader = HubRecordingReader.valid()
+        mixedMarkerReader.nodes[4]?.text = "🪙 3.75 / $10.00"
+        let mixedAfterProgressResult = TokenHubQuotaScanner().scan(using: mixedMarkerReader,
+                now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+                permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 19)
+        check(mixedAfterProgressResult.snapshot == nil,
+              "scanner rejects mixed dollar and coin markers in one window")
+
+        let coinWithoutPairReader = HubRecordingReader.valid()
+        coinWithoutPairReader.nodes[4]?.text = "🪙 3.75"
+        coinWithoutPairReader.addSevenDayWindow()
+        let coinWithoutPairResult = TokenHubQuotaScanner().scan(using: coinWithoutPairReader,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 20)
+        check(coinWithoutPairResult.snapshot == nil,
+              "coin amount without a pair cannot borrow a valid sibling window")
+
+        let reorderedCoinReader = HubRecordingReader.valid()
+        reorderedCoinReader.nodes[4]?.text = "🪙 3.75 / 10.00"
+        if var quotaGroup = reorderedCoinReader.nodes[2],
+           let amountIndex = quotaGroup.children.firstIndex(of: 4),
+           let progressIndex = quotaGroup.children.firstIndex(of: 6) {
+            quotaGroup.children.swapAt(amountIndex, progressIndex)
+            reorderedCoinReader.nodes[2] = quotaGroup
+        }
+        reorderedCoinReader.addSevenDayWindow()
+        let reorderedCoinResult = TokenHubQuotaScanner().scan(using: reorderedCoinReader,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 21)
+        check(reorderedCoinResult.snapshot == nil,
+              "coin amount moved after progress cannot borrow a valid sibling window")
         let deniedReader = HubRecordingReader.valid()
         let denied = TokenHubQuotaScanner().scan(using: deniedReader, now: Date(timeIntervalSince1970: 1_800_000_000),
             monotonicNow: { 10 }, permissionTrusted: false, refreshSeconds: 60,
@@ -689,6 +817,67 @@ extension CoreChecks {
               bothWindows.snapshot?.sevenDay != nil,
               "scanner accepts valid 5h and 7d sibling windows atomically")
 
+        let split = HubRecordingReader.valid()
+        split.addSplitSevenDayRev4(amount: "🪙 4.00 / 10.00")
+        let splitResult = TokenHubQuotaScanner().scan(using: split,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 22)
+        check(splitResult.status == .connected && splitResult.snapshot?.sevenDay?.usedPercent == Decimal(40)
+              && splitResult.snapshot?.sevenDay?.sourceSymbol == "🪙"
+              && splitResult.snapshot?.sevenDay?.usedAmount == Decimal(4)
+              && splitResult.snapshot?.sevenDay?.limitAmount == Decimal(10)
+              && splitResult.snapshot?.sevenDay?.resetDisplay == "未知"
+              && splitResult.snapshot?.sevenDay?.resetAt == nil,
+              "rev4 split graph accepts standalone percent and unknown reset")
+        check(split.events.contains { if case .progressValue(116) = $0 { return true }; return false }
+              && !split.events.contains { if case .progressValue(117) = $0 { return true }; return false },
+              "rev4 split graph reads usage progress and never reset-progress value")
+
+        let changing = HubRecordingReader.valid(); changing.addSplitSevenDayRev4()
+        changing.setSplitDrift(node: 111, first: "123 秒后刷新", second: "122 秒后刷新")
+        let changingResult = TokenHubQuotaScanner().scan(using: changing,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 23)
+        check(changingResult.status == .connected && changingResult.snapshot?.sevenDay?.resetAt == nil,
+              "rev4 countdown may change between two passes")
+
+        let percentDrift = HubRecordingReader.valid(); percentDrift.addSplitSevenDayRev4()
+        percentDrift.setSplitDrift(node: 112, first: "40%", second: "40.1%")
+        let percentDriftResult = TokenHubQuotaScanner().scan(using: percentDrift,
+            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 23)
+        check(percentDriftResult.snapshot == nil, "rev4 semantic percentage drift is rejected")
+
+        let negatives: [(String, (HubRecordingReader) -> Void)] = [
+            ("negative percentage", { $0.addSplitSevenDayRev4(percent: "-1%") }),
+            ("negative amount", { $0.addSplitSevenDayRev4(amount: "🪙 -1 / 10") }),
+            ("explicit dollar pair", { $0.addSplitSevenDayRev4(amount: "$4.00 / $10.00") }),
+            ("malformed coin pair", { $0.addSplitSevenDayRev4(amount: "🪙 4,00 / 10.00") }),
+            ("mixed coin pair", { $0.addSplitSevenDayRev4(amount: "🪙 4.00 / $10.00") }),
+            ("old combined title", { $0.addSplitSevenDayRev4(title: "7 天限额 已使用 40%") }),
+            ("wrong progress label", { $0.addSplitSevenDayRev4(progressLabel: "重置进度") }),
+            ("absolute reset label", { reader in reader.addSplitSevenDayRev4(); reader.nodes[130]!.children.append(118); reader.nodes[118] = HubFixtureNode(role: .staticText, identity: reader.selected, text: "重置"); reader.nodes[130]!.children.append(119); reader.nodes[119] = HubFixtureNode(role: .staticText, identity: reader.selected, text: "12-01 00:00") }),
+            ("unknown static text", { reader in reader.addSplitSevenDayRev4(); reader.nodes[120]!.children.append(119); reader.nodes[119] = HubFixtureNode(role: .staticText, identity: reader.selected, text: "意外") }),
+            ("unknown progress label", { reader in reader.addSplitSevenDayRev4(); reader.nodes[130]!.children.append(121); reader.nodes[121] = HubFixtureNode(role: .progressIndicator, identity: reader.selected, progressLabel: "未知进度") }),
+            ("percentage over 100", { $0.addSplitSevenDayRev4(percent: "101%") }),
+            ("percentage beyond tolerance", { reader in reader.addSplitSevenDayRev4(); reader.setSplitDrift(node: 112, first: "40%", second: "40.2%") }),
+            ("amount drift", { reader in reader.addSplitSevenDayRev4(); reader.setSplitDrift(node: 115, first: "🪙 4.00 / 10.00", second: "🪙 4.01 / 10.00") }),
+            ("wrong role", { reader in reader.addSplitSevenDayRev4(); reader.nodes[112]!.role = .button }),
+            ("wrong percent parent", { reader in reader.addSplitSevenDayRev4(); reader.nodes[120]!.children[2] = 150; reader.nodes[150] = HubFixtureNode(role: .group, identity: reader.selected, children: [112]) }),
+            ("wrong reset parent", { reader in reader.addSplitSevenDayRev4(); reader.nodes[130]!.children[2] = 151; reader.nodes[151] = HubFixtureNode(role: .group, identity: reader.selected, children: [117]) }),
+            ("wrong countdown parent", { reader in reader.addSplitSevenDayRev4(); reader.nodes[120]!.children[1] = 111; reader.nodes[140]!.children = [] }),
+            ("missing slot", { reader in reader.addSplitSevenDayRev4(); reader.nodes[120]!.children.removeAll { $0 == 112 } }),
+            ("duplicate slot", { reader in reader.addSplitSevenDayRev4(); reader.nodes[120]!.children.append(110) }),
+            ("wrong sibling order", { reader in reader.addSplitSevenDayRev4(); reader.nodes[120]!.children.swapAt(0, 1) })
+        ]
+        for (label, mutate) in negatives {
+            let malformed = HubRecordingReader.valid(); mutate(malformed)
+            let result = TokenHubQuotaScanner().scan(using: malformed,
+                now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+                permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 24)
+            check(result.snapshot == nil, "rev4 split graph rejects \(label)")
+        }
+
         for brokenReset in [nil, "02-30 23:59"] {
             let resetReader = HubRecordingReader.valid()
             resetReader.addSevenDayWindow()
@@ -709,14 +898,17 @@ extension CoreChecks {
             permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 9)
         check(validMonthlyScan.status == .connected && validMonthlyScan.snapshot?.monthly?.usedAmount == Decimal(string: "4.25"),
               "scanner accepts monthly used-only amount in its unique container")
-        let duplicateMonthlyReader = HubRecordingReader.valid()
-        duplicateMonthlyReader.addMonthlyGroup(amounts: ["$4.25", "$7.00"])
-        let duplicateMonthlyScan = TokenHubQuotaScanner().scan(using: duplicateMonthlyReader,
-            now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
-            permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 9)
-        check(duplicateMonthlyScan.snapshot == nil &&
-              duplicateMonthlyScan.failure == .malformedPresentField(.monthly),
-              "multiple monthly amount rows reject the entire scanner result")
+        for amounts in [["$4.25", "$7.00"], ["🪙 4.25", "🪙 7.00"],
+                        ["$4.25", "🪙 7.00"]] {
+            let duplicateMonthlyReader = HubRecordingReader.valid()
+            duplicateMonthlyReader.addMonthlyGroup(amounts: amounts)
+            let duplicateMonthlyScan = TokenHubQuotaScanner().scan(using: duplicateMonthlyReader,
+                now: Date(timeIntervalSince1970: 1_800_000_000), monotonicNow: { 10 },
+                permissionTrusted: true, refreshSeconds: 60, mode: .localCodex, generation: 9)
+            check(duplicateMonthlyScan.snapshot == nil &&
+                  duplicateMonthlyScan.failure == .malformedPresentField(.monthly),
+                  "multiple monthly amount rows reject the entire scanner result: \(amounts)")
+        }
 
         let replacedRootReader = HubRecordingReader.valid()
         var replacedRoot = replacedRootReader.nodes[1]!

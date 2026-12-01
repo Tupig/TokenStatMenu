@@ -6,57 +6,123 @@ import CoreFoundation
 public struct StreamParser {
     public enum Format { case sse, ndjson }
     private let format: Format
-    private var pending = Data()
-    private var dataLines: [Data] = []
-    private var eventSize = 0
+    private let cap = 2_097_152
+    private var line = Data()
+    private var event = Data()
+    private var lineOverflow = false
+    private var eventDiscarded = false
+    private var previousData = false
+    private var atStart = true
+    private var bomProbe = Data()
+    private var sawCR = false
+    private var pendingCR = false
     public init(format: Format) { self.format = format }
 
     public mutating func feed(_ bytes: Data, eof: Bool = false) throws -> [Data] {
-        pending.append(bytes)
         var result: [Data] = []
-        while let i = pending.firstIndex(of: 10) {
-            var line = Data(pending[..<i]); pending.removeSubrange(...i)
-            if line.last == 13 { line.removeLast() }
-            consume(line, into: &result)
-        }
-        // 未完成的超限行不能卡住后续解析，也不能带走本批已经结束的事件。
-        if pending.count > 2_097_152 {
-            pending.removeAll(keepingCapacity: true)
-            dataLines.removeAll(keepingCapacity: true)
-            eventSize = 0
-        }
+        for byte in bytes { consumeByte(byte, into: &result) }
         if eof {
-            if !pending.isEmpty { consume(pending, into: &result); pending.removeAll() }
+            if !bomProbe.isEmpty {
+                for b in bomProbe { appendByte(b) }
+                bomProbe.removeAll(keepingCapacity: true)
+            }
+            if format == .ndjson, pendingCR {
+                appendByte(13)
+                pendingCR = false
+            }
+            if !line.isEmpty || lineOverflow { finishLine(into: &result, stripNDJSONCR: false) }
             flush(into: &result)
         }
         return result
     }
-    private mutating func consume(_ line: Data, into result: inout [Data]) {
-        if format == .ndjson {
-            if !line.isEmpty, line.count <= 2_097_152 { result.append(line) }
+    private mutating func appendByte(_ byte: UInt8) {
+        guard !lineOverflow else { return }
+        if line.count == cap {
+            lineOverflow = true
             return
         }
-        if line.isEmpty { flush(into: &result); return }
-        if line.starts(with: Data("data:".utf8)) {
-            var data = Data(line.dropFirst(5))
-            if data.first == 32 { data.removeFirst() }
-            let nextSize = eventSize + data.count
-            guard nextSize <= 2_097_152 else {
-                dataLines.removeAll(keepingCapacity: true)
-                eventSize = 0
+        line.append(byte)
+    }
+    private mutating func consumeByte(_ byte: UInt8, into result: inout [Data]) {
+        if format == .sse && atStart {
+            bomProbe.append(byte)
+            if bomProbe.count < 3 { return }
+            atStart = false
+            if bomProbe == Data([0xEF, 0xBB, 0xBF]) {
+                bomProbe.removeAll(keepingCapacity: true)
                 return
             }
-            eventSize = nextSize
-            dataLines.append(data)
+            let replay = bomProbe
+            bomProbe.removeAll(keepingCapacity: true)
+            for b in replay { consumeCoreByte(b, into: &result) }
+            return
         }
+        consumeCoreByte(byte, into: &result)
+    }
+    private mutating func consumeCoreByte(_ byte: UInt8, into result: inout [Data]) {
+        if format == .sse, sawCR {
+            sawCR = false
+            if byte == 10 { return }
+        }
+        if format == .sse, byte == 13 {
+            sawCR = true
+            finishLine(into: &result)
+            return
+        }
+        if format == .ndjson, pendingCR {
+            pendingCR = false
+            if byte == 10 {
+                finishLine(into: &result)
+                return
+            }
+            appendByte(13)
+        }
+        if byte == 10 {
+            finishLine(into: &result)
+            return
+        }
+        if format == .ndjson, byte == 13 {
+            pendingCR = true
+            return
+        }
+        appendByte(byte)
+    }
+    private mutating func finishLine(into result: inout [Data], stripNDJSONCR: Bool = true) {
+        var current = line
+        line.removeAll(keepingCapacity: true)
+        let overflow = lineOverflow
+        lineOverflow = false
+        if format == .ndjson {
+            if stripNDJSONCR, current.last == 13 { current.removeLast() }
+            if !overflow, !current.isEmpty { result.append(current) }
+            return
+        }
+        if overflow {
+            eventDiscarded = true
+            previousData = false
+            return
+        }
+        if current.isEmpty {
+            flush(into: &result)
+            previousData = false
+            return
+        }
+        guard current.starts(with: Data("data:".utf8)) else { return }
+        var payload = Data(current.dropFirst(5))
+        if payload.first == 32 { payload.removeFirst() }
+        let added = payload.count + (previousData ? 1 : 0)
+        if eventDiscarded || event.count + added > cap {
+            eventDiscarded = true
+            previousData = true
+            return
+        }
+        if previousData { event.append(10) }
+        event.append(payload)
+        previousData = true
     }
     private mutating func flush(into result: inout [Data]) {
-        if !dataLines.isEmpty {
-            var data = Data()
-            for (i, line) in dataLines.enumerated() { if i > 0 { data.append(10) }; data.append(line) }
-            result.append(data)
-        }
-        dataLines.removeAll(keepingCapacity: true); eventSize = 0
+        if !eventDiscarded, previousData { result.append(event) }
+        event.removeAll(keepingCapacity: true); eventDiscarded = false; previousData = false
     }
 }
 
@@ -143,7 +209,7 @@ public enum UsageDecoder {
             result.output += message["thinking"] as? String ?? ""
         }
         result.output += obj["response"] as? String ?? ""
-        if obj["done"] as? Bool == true {
+        if let done = obj["done"] as? NSNumber, CFGetTypeID(done) == CFBooleanGetTypeID(), done.boolValue {
             result.terminal = true
             if let usage = counts.ollamaUsage {
                 result.usage = usage

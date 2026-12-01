@@ -202,6 +202,34 @@ final class WidgetSnapshotStoreTests: XCTestCase {
         XCTAssertEqual(metadata.st_mode & 0o777, 0o600)
     }
 
+    func testReadOnlyDirectoryReportsIOFailureAndPreservesOwnedSnapshot() throws {
+        try XCTSkipIf(geteuid() == 0, "root can bypass directory write permissions")
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokenstat-widget-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dirfd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirfd >= 0 else { return XCTFail("could not open fixture directory") }
+        defer { close(dirfd) }
+        let original = Data("original".utf8)
+        let replacement = Data("replacement".utf8)
+        let owned = try WidgetSnapshotStore.write(original, replacing: nil, directory: dirfd)
+        let file = root.appendingPathComponent(WidgetSnapshotStore.fileName)
+        let temporary = root.appendingPathComponent(WidgetSnapshotStore.temporaryName)
+
+        guard fchmod(dirfd, 0o500) == 0 else { return XCTFail("could not make fixture read-only") }
+        defer { fchmod(dirfd, 0o700) }
+        XCTAssertThrowsError(try WidgetSnapshotStore.write(replacement, replacing: owned, directory: dirfd)) { error in
+            XCTAssertEqual(error as? WidgetSnapshotStore.StoreError, .ioFailure)
+        }
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: temporary.path))
+
+        guard fchmod(dirfd, 0o700) == 0 else { return XCTFail("could not restore fixture write access") }
+        _ = try WidgetSnapshotStore.write(replacement, replacing: owned, directory: dirfd)
+        XCTAssertEqual(try Data(contentsOf: file), replacement)
+    }
+
     func testStaleTemporaryFileDoesNotBlockTheNextWrite() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("tokenstat-widget-tmp-\(UUID().uuidString)", isDirectory: true)

@@ -538,20 +538,26 @@ public struct TokenHubDirectQuotaClient: Sendable {
     }
 
     private static func liveCallbackRequest(url: URL) async throws -> String {
+        let location = try await fetchCallbackLocation(url: url)
+        return try accessToken(fromCallbackLocation: location, callbackURL: url)
+    }
+
+    static func fetchCallbackLocation(url: URL,
+                                      configuration: URLSessionConfiguration = .ephemeral) async throws -> String {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 10
         request.httpShouldHandleCookies = false
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
         let delegate = TokenHubRedirectCapture()
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        do { _ = try await session.data(for: request) }
+        do { _ = try await session.bytes(for: request) }
         catch {
             guard delegate.location != nil else { throw TokenHubDirectQuotaFailure.exchangeFailed }
         }
         guard let location = delegate.location else { throw TokenHubDirectQuotaFailure.redirectMissing }
-        return try accessToken(fromCallbackLocation: location, callbackURL: url)
+        return location
     }
 
     /// 只解析捕获的 Location，不实际跳转，可离线测试重定向校验。

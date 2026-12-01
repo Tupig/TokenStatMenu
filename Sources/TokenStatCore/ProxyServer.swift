@@ -1,9 +1,20 @@
 import Foundation
 import Network
 
+enum ProxyReceiveDisposition {
+    case failed, wait, closedIncomplete
+    case forward(LocalRequest, observeDisconnect: Bool)
+}
+
 /// 公开的本地 API：POST 受支持的推理路由，GET /health，以及带认证的 GET /tokenstat/status。
 /// 不做 CONNECT、TLS 拦截、全局代理设置或企业凭据发现。
 public final class ProxyServer {
+    static func receiveDisposition(_ data: Data?, complete: Bool, error: NWError?, decode: (Data) throws -> LocalRequest?) rethrows -> ProxyReceiveDisposition {
+        if error != nil { return .failed }
+        guard let data else { return complete ? .closedIncomplete : .wait }
+        guard let request = try decode(data) else { return complete ? .closedIncomplete : .wait }
+        return .forward(request, observeDisconnect: !complete)
+    }
     private let queue = DispatchQueue(label: "TokenStatMenu.proxy", qos: .utility)
     private var listener: NWListener?
     private var peers: [UUID: ProxyPeer] = [:]
@@ -99,15 +110,21 @@ private final class ProxyPeer: NSObject, URLSessionDataDelegate, URLSessionTaskD
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
             guard let self, !self.closed else { return }
             do {
-                if let request = try self.decoder.feed(data ?? Data()) {
+                switch try ProxyServer.receiveDisposition(data, complete: complete, error: error,
+                    decode: { try self.decoder.feed($0) }) {
+                case .failed:
+                    self.close(reason: "请求接收失败")
+                case .closedIncomplete:
+                    self.close(reason: "请求不完整")
+                case .wait:
+                    self.receiveRequest()
+                case .forward(let request, let observeDisconnect):
                     self.headerDeadline?.cancel(); self.headerDeadline = nil
                     self.handle(request)
                     self.decoder = HTTPDecoder() // 转发后释放缓存的请求。
                     // 观察客户端在 URLSession 仍在产出数据时断开连接。
-                    self.observeDisconnect(); return
+                    if observeDisconnect { self.observeDisconnect() }
                 }
-                if complete || error != nil { self.close(reason: "请求不完整") }
-                else { self.receiveRequest() }
             } catch { self.respond(400, message: error.localizedDescription) }
         }
     }
