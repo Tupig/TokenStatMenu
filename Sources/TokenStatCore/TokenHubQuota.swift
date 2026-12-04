@@ -81,14 +81,21 @@ public struct TokenHubQuotaSnapshot: Equatable, Sendable {
     public let monthly: TokenHubMonthlyUsage?
     /// 可用重置券数量；接口未提供或读取失败时为 nil，不猜测为 0。
     public let resetVoucherCount: Int?
+    /// 可用重置券的最近可证到期时间；响应形状或日期不完整时为 nil。
+    ///
+    /// 此处保留来源解析出的原始合法时间。是否仍可显示由 App/Widget 在各自
+    /// 的当前时刻统一投影，避免在采集阶段丢弃已到期事实后让旧券数复活。
+    public let resetVoucherExpiresAt: Date?
     public let observedAt: Date
     /// 明确的非数值额度状态。正常有限值仍由对应 numeric 字段表示。
     public let states: [TokenHubQuotaField: TokenHubQuotaValueState]
     public init(identity: TokenHubIdentity, fiveHour: TokenHubWindowQuota?, sevenDay: TokenHubWindowQuota?,
-                monthly: TokenHubMonthlyUsage?, resetVoucherCount: Int? = nil, observedAt: Date,
+                monthly: TokenHubMonthlyUsage?, resetVoucherCount: Int? = nil,
+                resetVoucherExpiresAt: Date? = nil, observedAt: Date,
                 states: [TokenHubQuotaField: TokenHubQuotaValueState] = [:]) {
         self.identity = identity; self.fiveHour = fiveHour; self.sevenDay = sevenDay
         self.monthly = monthly; self.resetVoucherCount = resetVoucherCount
+        self.resetVoucherExpiresAt = resetVoucherExpiresAt
         self.observedAt = observedAt; self.states = states
     }
 }

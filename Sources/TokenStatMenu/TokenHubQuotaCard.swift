@@ -54,10 +54,13 @@ enum TokenHubDecimalFormatter {
     private static func currentSnapshot(_ presentation: TokenHubQuotaPresentation) -> TokenHubQuotaSnapshot? {
         guard presentation.snapshotFresh, let raw = presentation.snapshot,
               presentation.fiveHourCurrent != nil || presentation.sevenDayCurrent != nil
-                || presentation.monthlyCurrent != nil || !presentation.states.isEmpty else { return nil }
+                || presentation.monthlyCurrent != nil || !presentation.states.isEmpty
+                || presentation.currentResetVoucherCount != nil else { return nil }
         return TokenHubQuotaSnapshot(identity: raw.identity, fiveHour: presentation.fiveHourCurrent,
             sevenDay: presentation.sevenDayCurrent, monthly: presentation.monthlyCurrent,
-            resetVoucherCount: raw.resetVoucherCount, observedAt: raw.observedAt,
+            resetVoucherCount: presentation.currentResetVoucherCount,
+            resetVoucherExpiresAt: presentation.currentResetVoucherExpiresAt,
+            observedAt: raw.observedAt,
             states: presentation.states)
     }
     var emptyStateText: String { enabled ? status : "自动读取已关闭" }
@@ -81,7 +84,8 @@ enum TokenHubDecimalFormatter {
                     quotaFieldRow("7 天", field: .sevenDay, raw: snapshot.sevenDay,
                                   current: presentation.sevenDayCurrent, projection: presentation.sevenDay)
                     monthlyFieldRow(snapshot.monthly)
-                    voucherRow(presentation.snapshotFresh ? snapshot.resetVoucherCount : nil)
+                    voucherRow(presentation.currentResetVoucherCount,
+                               expiry: presentation.currentResetVoucherExpiresAt)
                     Text("\(directSource ? "后台读取" : "界面读取")于 \(snapshot.observedAt.formatted(.dateTime.hour().minute()))；快照有效期 \(Int(max(120, refreshSeconds * 2))) 秒")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
@@ -175,15 +179,30 @@ enum TokenHubDecimalFormatter {
             }
         }.font(.callout)
     }
-    private func voucherRow(_ count: Int?) -> some View {
-        HStack(spacing: 6) {
-            Text("重置券").fontWeight(.medium)
-            Spacer(minLength: 0)
-            Text(count.map { "\($0) 张" } ?? "未知")
-                .fontWeight(.semibold).monospacedDigit()
-                .foregroundStyle(count == nil ? Color.secondary : Color.primary)
-        }
-        .font(.callout)
+    private func voucherRow(_ count: Int?, expiry: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text("重置券").fontWeight(.medium)
+                Spacer(minLength: 0)
+                Text(count.map { "\($0) 张" } ?? "未知")
+                    .fontWeight(.semibold).monospacedDigit()
+                    .foregroundStyle(count == nil ? Color.secondary : Color.primary)
+            }
+            if let count, count > 0 {
+                HStack {
+                    Spacer(minLength: 0)
+                    Text(expiry.map { "到期 \(Self.voucherTimeText($0))" } ?? "到期时间未知")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }.font(.callout)
+    }
+    private static func voucherTimeText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter.string(from: date)
     }
     private func unknownWindowRow(_ title: String) -> some View {
         HStack {

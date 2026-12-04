@@ -176,7 +176,7 @@ struct StatusBarContentFactories {
             sourceStatus: model.sourceStatus,
             widgetSnapshotPublished: model.widgetSnapshotPublished,
             widgetChannelUnavailable: model.widgetChannelUnavailable,
-            resetVoucherPresent: model.tokenHubQuotaSnapshot?.resetVoucherCount != nil,
+            resetVoucherPresent: projection.currentResetVoucherCount != nil,
             backgroundServiceResources: model.backgroundServiceResources)
         if let data = try? JSONEncoder().encode(report) {
             DispatchQueue.global(qos: .utility).async { try? data.write(to: url, options: .atomic) }

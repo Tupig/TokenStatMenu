@@ -984,7 +984,7 @@ extension CoreChecks {
             .sevenDay: .exceeded(resetAt: now.addingTimeInterval(7_200)),
             .monthly: .exceeded(resetAt: nil),
         ]
-        for scenario in ["valid", "zero", "http", "malformed", "throw", "quota-error", "quota-malformed", "callback-error", "identity-change", "retry"] {
+        for scenario in ["valid", "zero", "partial", "http", "malformed", "throw", "quota-error", "quota-malformed", "callback-error", "identity-change", "retry"] {
             let home = FileManager.default.temporaryDirectory.appendingPathComponent("voucher-transport-" + UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: home) }
             let database = TokenHubConnectionDiscovery.defaultDatabaseURL(home: home)
@@ -1019,8 +1019,18 @@ extension CoreChecks {
                 if scenario == "identity-change" {
                     try writeDirectQuotaFixture(at: database, now: now, sessionToken: "changed-session")
                 }
+                let voucherPayload: String
+                if !filtersMatch {
+                    voucherPayload = #"{"data":{"total":9}}"#
+                } else if scenario == "zero" {
+                    voucherPayload = #"{"data":{"total":0,"items":[]}}"#
+                } else if scenario == "partial" {
+                    voucherPayload = #"{"data":{"total":3,"items":[{"expires_at":"2027-01-15T10:00:00Z"}]}}"#
+                } else {
+                    voucherPayload = #"{"data":{"total":3,"items":[{"expires_at":"2027-01-15T10:30:00Z"},{"expires_at":"2027-01-15T10:00:00Z"},{"expires_at":"2027-01-15T11:00:00Z"}]}}"#
+                }
                 return TokenHubDirectQuotaHTTPResponse(statusCode: scenario == "http" ? 503 : 200,
-                    data: scenario == "malformed" ? Data("{}".utf8) : json(!filtersMatch ? #"{"data":{"total":9}}"# : scenario == "zero" ? #"{"data":{"total":0}}"# : #"{"data":{"total":3}}"#))
+                    data: scenario == "malformed" ? Data("{}".utf8) : json(voucherPayload))
             }, recordSelector: { url, bearer in
                 calls.withLock { $0.append("selector|\(url.path)|\(bearer)") }
             }), callbackRequest: { url in
@@ -1078,8 +1088,12 @@ extension CoreChecks {
                       "voucher failure does not discard the current quota values \(scenario)")
                 check(result?.states == expectedStates,
                       "Core client return rebuild preserves all states and per-field resets for \(scenario)")
-                check(result?.resetVoucherCount == (["valid", "retry"].contains(scenario) ? 3 : scenario == "zero" ? 0 : nil),
+                check(result?.resetVoucherCount == (["valid", "retry", "partial"].contains(scenario) ? 3 : scenario == "zero" ? 0 : nil),
                       "voucher \(scenario) preserves count or unknown without live transport")
+                let expectedExpiry = ["valid", "retry"].contains(scenario)
+                    ? Date(timeIntervalSince1970: 1_800_007_200) : nil
+                check(result?.resetVoucherExpiresAt == expectedExpiry,
+                      "voucher \(scenario) transports only a complete-shape parsed expiry; failures stay isolated")
             }
         }
     }

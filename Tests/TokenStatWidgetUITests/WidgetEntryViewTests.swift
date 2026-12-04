@@ -31,6 +31,59 @@ final class WidgetEntryViewTests: XCTestCase {
         XCTAssertNil(timeline.entries[2].snapshot?.currentWindow(snapshot.sevenDay, field: .sevenDay, at: timeline.entries[2].date))
     }
 
+    func testVEXP3TimelineAndRenderedExpiryUseTheCurrentVoucherProjection() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expiry = now.addingTimeInterval(60)
+        let quotaReset = now.addingTimeInterval(90)
+        let snapshot = WidgetQuotaSnapshot(writtenAt: now, observedAt: now,
+            validUntil: now.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: nil, sevenDay: .init(remainingPercent: 70, resetsAt: quotaReset),
+            monthly: nil, local: nil, resetVoucherCount: 3, resetVoucherExpiresAt: expiry)
+        let provider = WidgetProvider(now: { now }, available: { true }, read: { snapshot })
+        let timeline = provider.timeline()
+        XCTAssertEqual(timeline.entries.map(\.date), [now, expiry, quotaReset, now.addingTimeInterval(120.001)],
+                       "voucher expiry is independent from a later quota reset")
+        guard timeline.entries.count >= 2 else { return }
+        let before = timeline.entries[0].snapshot
+        let atExpiry = timeline.entries[1].snapshot
+        XCTAssertEqual(before?.currentResetVoucherCount(at: now), 3)
+        XCTAssertEqual(before?.currentResetVoucherExpiresAt(at: now), expiry)
+        XCTAssertNil(atExpiry?.currentResetVoucherCount(at: expiry))
+        XCTAssertNil(atExpiry?.currentResetVoucherExpiresAt(at: expiry))
+        XCTAssertNotNil(atExpiry?.currentWindow(atExpiry?.sevenDay, field: .sevenDay, at: expiry),
+                        "only the voucher state expires")
+
+        let equalResetSnapshot = WidgetQuotaSnapshot(writtenAt: now, observedAt: now,
+            validUntil: now.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: nil, sevenDay: .init(remainingPercent: 70, resetsAt: expiry),
+            monthly: nil, local: nil, resetVoucherCount: 3, resetVoucherExpiresAt: expiry)
+        let equalResetTimeline = WidgetProvider(now: { now }, available: { true }, read: { equalResetSnapshot }).timeline()
+        XCTAssertEqual(equalResetTimeline.entries.map(\.date), [now, expiry, now.addingTimeInterval(120.001)],
+                       "equal voucher and quota boundaries use one exact deduplicated timeline entry")
+        guard equalResetTimeline.entries.count >= 2 else { return }
+        let atEqualBoundary = equalResetTimeline.entries[1].snapshot
+        XCTAssertNil(atEqualBoundary?.currentResetVoucherCount(at: expiry))
+        XCTAssertNil(atEqualBoundary?.currentWindow(atEqualBoundary?.sevenDay, field: .sevenDay, at: expiry))
+
+        let originalTimeZone = NSTimeZone.default
+        NSTimeZone.default = TimeZone(secondsFromGMT: 8 * 60 * 60)!
+        defer { NSTimeZone.default = originalTimeZone }
+        for dark in [false, true] {
+            let live = try await render(.init(date: now, snapshot: snapshot, channelAvailable: true),
+                                        dark: dark, wallClock: { now })
+            XCTAssertTrue(live.text.contains("3张"), live.text)
+            // `render` removes OCR spaces before assertions, so preserve the
+            // formatted date components while matching that normalized output.
+            XCTAssertTrue(live.text.contains("重置01-1516:01"), live.text)
+            XCTAssertTrue(live.text.contains("到期01-1516:01"), live.text)
+            let expired = try await render(.init(date: expiry, snapshot: snapshot, channelAvailable: true),
+                                           dark: dark, needsUnknown: true, wallClock: { expiry })
+            XCTAssertFalse(expired.text.contains("3张"), expired.text)
+            XCTAssertTrue(expired.labels.contains("未知"), expired.text)
+            XCTAssertTrue(expired.text.contains("70.00%"), expired.text)
+        }
+    }
+
     func testTimelineProviderPreservesUnavailableAndInvalidReadStates() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var reads = 0

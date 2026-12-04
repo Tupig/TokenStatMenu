@@ -7,6 +7,35 @@ import TokenStatWidgetShared
 final class WidgetQuotaStateStrictnessTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testVEXP3RequiresAClosedTypedVoucherExpiryField() throws {
+        let base = #"""
+        {"schemaVersion":3,"writtenAtMs":1800000000000,"observedAtMs":1800000000000,
+         "validUntilMs":1800000120000,"hubSource":"direct","hubState":"ready",
+         "fiveHour":null,"sevenDay":null,"monthly":null,"local":null,
+         "resetVoucherCount":3,"resetVoucherExpiresAtMs":1800000060000,
+         "states":{"fiveHour":null,"sevenDay":null,"monthly":null}}
+        """#
+        let accepted = try WidgetSnapshotCodec.decode(Data(base.utf8), now: now)
+        XCTAssertEqual(accepted.resetVoucherCount, 3)
+        XCTAssertEqual(accepted.resetVoucherExpiresAt, now.addingTimeInterval(60))
+
+        let missing = base.replacingOccurrences(of: ",\"resetVoucherExpiresAtMs\":1800000060000", with: "")
+        XCTAssertThrowsError(try WidgetSnapshotCodec.decode(Data(missing.utf8), now: now),
+                             "v3 must make the extension field explicit even when it is null")
+        let unknown = base.replacingOccurrences(of: "\"resetVoucherExpiresAtMs\":1800000060000",
+                                                 with: "\"resetVoucherExpiresAtMs\":1800000060000,\"extra\":1")
+        XCTAssertThrowsError(try WidgetSnapshotCodec.decode(Data(unknown.utf8), now: now),
+                             "v3 remains a closed root object")
+        for literal in ["true", "1.5", "\"1800000060000\"", "-1", "253402300800000"] {
+            let malformed = base.replacingOccurrences(of: "1800000060000", with: literal)
+            XCTAssertThrowsError(try WidgetSnapshotCodec.decode(Data(malformed.utf8), now: now),
+                                 "voucher expiry must be an in-range integer millisecond: \(literal)")
+        }
+        let zeroWithExpiry = base.replacingOccurrences(of: "\"resetVoucherCount\":3", with: "\"resetVoucherCount\":0")
+        XCTAssertThrowsError(try WidgetSnapshotCodec.decode(Data(zeroWithExpiry.utf8), now: now),
+                             "v3 rejects an expiry paired with valid zero")
+    }
+
     func testV2AcceptsNullAndIntegerStateResetsWithExactFieldAssociation() throws {
         let states = #"{"fiveHour":{"kind":"unlimited","resetsAtMs":0},"sevenDay":{"kind":"exceeded","resetsAtMs":1800000001000},"monthly":null}"#
         let snapshot = try WidgetSnapshotCodec.decode(payload(states: states), now: now)

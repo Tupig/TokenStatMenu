@@ -84,7 +84,8 @@ struct WidgetEntryView: View {
             Spacer(minLength: 6)
             monthlyLine(monthly, state: monthlyState)
             Spacer(minLength: 6)
-            voucherLine(snapshot.currentResetVoucherCount(at: now))
+            voucherLine(snapshot.currentResetVoucherCount(at: now),
+                        expiry: snapshot.currentResetVoucherExpiresAt(at: now))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -182,14 +183,27 @@ struct WidgetEntryView: View {
     // 同一个 Text 同时供实际视图和精确文案契约使用，不提供独立测试文案。
     var voucherTitle: Text { Text("重置券") }
 
-    private func voucherLine(_ count: Int?) -> some View {
-        HStack(spacing: 2) {
-            voucherTitle
-                .font(.system(size: 10, weight: .medium))
-            Spacer(minLength: 2)
-            Text(count.map { "\($0) 张" } ?? "未知")
-                .font(.system(size: 10, weight: .semibold))
-                .monospacedDigit()
+    private func voucherLine(_ count: Int?, expiry: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 2) {
+                voucherTitle
+                    .font(.system(size: 10, weight: .medium))
+                Spacer(minLength: 2)
+                Text(count.map { "\($0) 张" } ?? "未知")
+                    .font(.system(size: 10, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(count == nil ? .tertiary : .primary)
+            }
+            if let count, count > 0 {
+                HStack(spacing: 2) {
+                    Spacer(minLength: 2)
+                    Text(expiry.map(expiryText) ?? "到期未知")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
         }
     }
 
@@ -217,6 +231,13 @@ struct WidgetEntryView: View {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "MM-dd HH:mm"
         return "重置 \(formatter.string(from: date))"
+    }
+
+    private func expiryText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return "到期 \(formatter.string(from: date))"
     }
 
     private func quotaBar(_ used: Double?) -> some View {

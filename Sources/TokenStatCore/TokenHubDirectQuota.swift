@@ -374,22 +374,24 @@ public struct TokenHubDirectQuotaClient: Sendable {
             ? TokenHubDirectQuotaDecoder.decodeSubscriptionUsage(response.data, identity: identity, now: observedAt)
             : TokenHubDirectQuotaDecoder.decode(response.data, identity: identity, now: observedAt)
         // 先确认额度有效，再用同一个可注入transport读取券；失败仅令券未知。
-        let voucherCount = await resetVoucherCount(baseURL: settings.aiManagerBaseURL, access: access)
+        let voucherSummary = await resetVoucherSummary(baseURL: settings.aiManagerBaseURL, access: access)
         try Self.requireUnchangedSettings(settings, home: home, now: nowProvider())
         return TokenHubQuotaSnapshot(identity: decoded.identity, fiveHour: decoded.fiveHour,
                                      sevenDay: decoded.sevenDay, monthly: decoded.monthly,
-                                     resetVoucherCount: voucherCount, observedAt: decoded.observedAt,
+                                     resetVoucherCount: voucherSummary?.count,
+                                     resetVoucherExpiresAt: voucherSummary?.resetVoucherExpiresAt,
+                                     observedAt: decoded.observedAt,
                                      states: decoded.states)
     }
 
-    /// 读取当前可用的重置券数量；接口不可用或响应异常时返回 nil。
-    private func resetVoucherCount(baseURL: URL, access: String) async -> Int? {
+    /// 读取当前可用的重置券摘要；接口不可用或响应异常时返回 nil。
+    private func resetVoucherSummary(baseURL: URL, access: String) async -> TokenHubResetVoucherSummary? {
         guard let url = Self.resetVoucherURL(baseURL: baseURL) else { return nil }
         do {
             let response = try await request(url, access)
             guard (200..<300).contains(response.statusCode),
                   response.data.count <= Self.maximumResponseBytes else { return nil }
-            return TokenHubResetVoucherDecoder.decode(response.data)
+            return TokenHubResetVoucherDecoder.decodeSummary(response.data)
         } catch {
             return nil
         }
@@ -916,21 +918,128 @@ public enum TokenHubDirectQuotaDecoder {
     }
 }
 
-/// 解码 `/api/v1/me/reset-vouchers` 的可用券总数。
+/// 重置券接口中可安全投影到其它模块的最小摘要。
 ///
-/// 只接受可用券筛选响应中的非负整数 `data.total`；字段缺失、类型异常或超出上限时返回 nil。
+/// 绝不携带券 ID、原始条目、响应、URL 或会话。数量和到期日独立：不完整
+/// 的日期形状不能否定已严格解析出的 `count`。
+public struct TokenHubResetVoucherSummary: Equatable, Sendable {
+    public let count: Int
+    public let resetVoucherExpiresAt: Date?
+
+    public init(count: Int, resetVoucherExpiresAt: Date?) {
+        self.count = count
+        self.resetVoucherExpiresAt = resetVoucherExpiresAt
+    }
+}
+
+/// 解码 `/api/v1/me/reset-vouchers` 的可用券摘要。
+///
+/// `decode(_:)` 保留为数量兼容接口。`decodeSummary(_:)` 只在第一页 100 项
+/// 的完整本地形状中输出最早到期时间；它不接收墙上时钟，因此合法的过去日期
+/// 也必须保留给统一显示投影处理。
 public enum TokenHubResetVoucherDecoder {
     public static func decode(_ data: Data) -> Int? {
+        decodeSummary(data)?.count
+    }
+
+    public static func decodeSummary(_ data: Data) -> TokenHubResetVoucherSummary? {
         guard data.count <= 1_048_576,
               let root = try? JSONSerialization.jsonObject(with: data, options: []),
               let object = root as? [String: Any],
               let payload = object["data"] as? [String: Any],
-              let raw = payload["total"] as? NSNumber,
+              let count = count(payload["total"]) else { return nil }
+        guard count > 0 else {
+            return TokenHubResetVoucherSummary(count: 0, resetVoucherExpiresAt: nil)
+        }
+        return TokenHubResetVoucherSummary(count: count,
+                                            resetVoucherExpiresAt: completeExpiry(in: payload, total: count))
+    }
+
+    private static func count(_ value: Any?) -> Int? {
+        guard let raw = value as? NSNumber,
               CFGetTypeID(raw) != CFBooleanGetTypeID() else { return nil }
         let value = raw.doubleValue
         guard value.isFinite, value >= 0, value <= 1_000_000,
               value == value.rounded() else { return nil }
         return Int(value)
+    }
+
+    /// `items.count == total` only proves this bounded local response shape; it
+    /// does not claim server pagination semantics. An explicitly present page
+    /// field must agree with the unchanged request, otherwise count stays valid
+    /// but expiry is unknown.
+    private static func completeExpiry(in payload: [String: Any], total: Int) -> Date? {
+        guard (1...100).contains(total),
+              pageValue(payload, key: "page", expected: 1),
+              pageValue(payload, key: "page_size", expected: 100),
+              let items = payload["items"] as? [Any], items.count == total else { return nil }
+        var earliest: Date?
+        for item in items {
+            guard let object = item as? [String: Any],
+                  let text = object["expires_at"] as? String,
+                  let date = strictRFC3339Date(text) else { return nil }
+            earliest = min(earliest ?? date, date)
+        }
+        return earliest
+    }
+
+    /// An omitted page field is permitted because earlier API responses only
+    /// supplied `total`; an explicit null, wrong type, or conflict is not.
+    private static func pageValue(_ payload: [String: Any], key: String, expected: Int) -> Bool {
+        guard let raw = payload[key] else { return true }
+        return count(raw) == expected
+    }
+
+    private static func strictRFC3339Date(_ text: String) -> Date? {
+        guard text.utf8.count <= 128,
+              text.range(of: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})\z"#,
+                         options: .regularExpression) != nil,
+              validCalendarDatePrefix(text), validTimeZoneSuffix(text) else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = formatter.date(from: text) ?? {
+            formatter.formatOptions = [.withInternetDateTime]
+            return formatter.date(from: text)
+        }()
+        guard let date else { return nil }
+        let seconds = date.timeIntervalSince1970
+        // Keep the same nonnegative Unix-millisecond envelope as the shared
+        // Widget snapshot. The upper bound is 9999-12-31T23:59:59.999Z.
+        guard seconds.isFinite, seconds >= 0, seconds <= 253_402_300_799.999 else { return nil }
+        return date
+    }
+
+    /// `ISO8601DateFormatter` accepts calendar overflow on some OS releases.
+    /// Validate the fixed RFC3339 date/time prefix before it can normalize a
+    /// malformed date such as February 30 into a different instant.
+    private static func validCalendarDatePrefix(_ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        guard bytes.count >= 20 else { return false }
+        func pair(_ start: Int) -> Int {
+            Int(bytes[start] - 48) * 10 + Int(bytes[start + 1] - 48)
+        }
+        let year = Int(bytes[0] - 48) * 1_000 + Int(bytes[1] - 48) * 100
+            + Int(bytes[2] - 48) * 10 + Int(bytes[3] - 48)
+        let month = pair(5), day = pair(8), hour = pair(11), minute = pair(14), second = pair(17)
+        guard (1...12).contains(month), (0...23).contains(hour),
+              (0...59).contains(minute), (0...59).contains(second) else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        guard let date = calendar.date(from: DateComponents(year: year, month: month, day: day)),
+              calendar.component(.year, from: date) == year,
+              calendar.component(.month, from: date) == month,
+              calendar.component(.day, from: date) == day else { return false }
+        return true
+    }
+
+    private static func validTimeZoneSuffix(_ text: String) -> Bool {
+        guard text.last != "Z" else { return true }
+        let bytes = Array(text.utf8)
+        guard bytes.count >= 6 else { return false }
+        let start = bytes.count - 6
+        let hour = Int(bytes[start + 1] - 48) * 10 + Int(bytes[start + 2] - 48)
+        let minute = Int(bytes[start + 4] - 48) * 10 + Int(bytes[start + 5] - 48)
+        return (0...23).contains(hour) && (0...59).contains(minute)
     }
 }
 

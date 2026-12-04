@@ -81,7 +81,7 @@ extension TokenHubQuotaStateTests {
         XCTAssertEqual(transport.states, fullExpected, "DTO extraction preserves status-to-field mapping and resets")
         XCTAssertEqual(materialized.states, fullExpected, "DTO materialization preserves status-to-field mapping and resets")
         XCTAssertEqual(Set(Mirror(reflecting: transport).children.compactMap(\.label)),
-                       Set(["fiveHour", "sevenDay", "monthly", "resetVoucherCount", "observedAt", "states"]),
+                       Set(["fiveHour", "sevenDay", "monthly", "resetVoucherCount", "resetVoucherExpiresAt", "observedAt", "states"]),
                        "display DTO has a closed field surface with no identity, URL, path, or credential")
         let sanitizedIdentity = TokenHubIdentity(pid: 0, bundleID: TokenHubTarget.bundleID,
                                                  executablePath: "sanitized")
@@ -142,17 +142,27 @@ extension TokenHubQuotaStateTests {
         XCTAssertEqual(initialWidget.sevenDay?.sourceSymbol, "🪙")
         XCTAssertNil(initialWidget.resetVoucherCount)
 
-        func copy(_ snapshot: TokenHubQuotaSnapshot, voucherCount: Int?, observedAt: Date) -> TokenHubQuotaSnapshot {
+        func copy(_ snapshot: TokenHubQuotaSnapshot, voucherCount: Int?, voucherExpiry: Date?, observedAt: Date) -> TokenHubQuotaSnapshot {
             TokenHubQuotaSnapshot(identity: snapshot.identity, fiveHour: snapshot.fiveHour,
                 sevenDay: snapshot.sevenDay, monthly: snapshot.monthly,
-                resetVoucherCount: voucherCount, observedAt: observedAt, states: snapshot.states)
+                resetVoucherCount: voucherCount, resetVoucherExpiresAt: voucherExpiry,
+                observedAt: observedAt, states: snapshot.states)
         }
         let zeroObservedAt = now.addingTimeInterval(1)
-        let zeroCore = copy(decoded, voucherCount: 0, observedAt: zeroObservedAt)
+        let zeroCore = copy(decoded, voucherCount: 0, voucherExpiry: nil, observedAt: zeroObservedAt)
         let zeroTransport = DirectQuotaTransportSnapshot(snapshot: zeroCore)
         XCTAssertEqual(zeroTransport.states, fullExpected)
         XCTAssertEqual(zeroTransport.materializedSnapshot().resetVoucherCount, 0)
+        XCTAssertNil(zeroTransport.materializedSnapshot().resetVoucherExpiresAt,
+                     "valid zero crosses the sanitized DTO without a fabricated date")
         XCTAssertEqual(zeroTransport.materializedSnapshot().states, fullExpected)
+        let expiryObservedAt = zeroObservedAt.addingTimeInterval(1)
+        let expiry = expiryObservedAt.addingTimeInterval(30)
+        let datedTransport = DirectQuotaTransportSnapshot(snapshot: copy(decoded, voucherCount: 3,
+            voucherExpiry: expiry, observedAt: expiryObservedAt))
+        XCTAssertEqual(datedTransport.materializedSnapshot().resetVoucherCount, 3)
+        XCTAssertEqual(datedTransport.materializedSnapshot().resetVoucherExpiresAt, expiry,
+                       "the sanitized DTO carries only the parsed expiry Date, never voucher items")
         transportBox.withLock { $0 = zeroTransport }
         wall.set(zeroObservedAt)
         model.refreshTokenHubQuota(observationNow: zeroObservedAt)
@@ -206,7 +216,14 @@ extension TokenHubQuotaStateTests {
         wall.set(monthlyReset)
         model.tick()
         XCTAssertEqual(resetPublications, 3, "monthly state-only reset notifies at equality")
-        XCTAssertNil(model.freshTokenHubQuota(at: monthlyReset), "all fields are unknown after their own reset")
+        let monthlyFresh = try XCTUnwrap(model.freshTokenHubQuota(at: monthlyReset),
+            "the independently valid zero voucher keeps the snapshot current after quota resets")
+        XCTAssertNil(monthlyFresh.fiveHour)
+        XCTAssertNil(monthlyFresh.sevenDay)
+        XCTAssertNil(monthlyFresh.monthly)
+        XCTAssertEqual(monthlyFresh.resetVoucherCount, 0)
+        XCTAssertNil(monthlyFresh.resetVoucherExpiresAt)
+        XCTAssertTrue(monthlyFresh.states.isEmpty)
         let monthlyPresentation = model.quotaPresentation(at: monthlyReset)
         XCTAssertFalse(model.title(at: monthlyReset, quotaPresentation: monthlyPresentation).contains("已超限"))
         let widgetAfterMonthlyReset = model.makeWidgetQuotaSnapshot(at: monthlyReset)
@@ -243,15 +260,31 @@ extension TokenHubQuotaStateTests {
             XCTAssertTrue(projection.snapshotFresh, "reset boundary remains inside snapshot freshness: \(label)")
             XCTAssertEqual(projection.states, expected, "projected state map at \(label)")
             let fresh = model.freshTokenHubQuota(at: instant)
-            if expected.isEmpty { XCTAssertNil(fresh, "no expired state/numeric value resurrects at \(label)") }
-            else {
+            if expected.isEmpty {
+                let zeroVoucherOnly = try XCTUnwrap(fresh,
+                    "the valid zero voucher keeps the snapshot current at \(label)")
+                XCTAssertNil(zeroVoucherOnly.fiveHour, "expired five-hour value cannot resurrect at \(label)")
+                XCTAssertNil(zeroVoucherOnly.sevenDay, "expired seven-day value cannot resurrect at \(label)")
+                XCTAssertNil(zeroVoucherOnly.monthly, "expired monthly value cannot resurrect at \(label)")
+                XCTAssertEqual(zeroVoucherOnly.resetVoucherCount, 0)
+                XCTAssertNil(zeroVoucherOnly.resetVoucherExpiresAt)
+                XCTAssertEqual(zeroVoucherOnly.states, expected)
+            } else {
                 XCTAssertEqual(fresh?.states, expected, "fresh helper preserves only current states at \(label)")
                 XCTAssertEqual(fresh?.resetVoucherCount, 0, "zero voucher remains distinct and current at \(label)")
             }
             let card = TokenHubQuotaCard(presentation: projection, status: "ready", enabled: true,
                                          refreshSeconds: 60, directSource: true)
-            if expected.isEmpty { XCTAssertNil(card.snapshot, "Card has no current status at \(label)") }
-            else { XCTAssertEqual(card.snapshot?.states, expected, "Card uses only current per-field states at \(label)") }
+            if expected.isEmpty {
+                let zeroVoucherOnly = try XCTUnwrap(card.snapshot,
+                    "Card retains the independently valid zero voucher at \(label)")
+                XCTAssertNil(zeroVoucherOnly.fiveHour, "Card cannot revive expired five-hour at \(label)")
+                XCTAssertNil(zeroVoucherOnly.sevenDay, "Card cannot revive expired seven-day at \(label)")
+                XCTAssertNil(zeroVoucherOnly.monthly, "Card cannot revive expired monthly at \(label)")
+                XCTAssertEqual(zeroVoucherOnly.resetVoucherCount, 0)
+                XCTAssertNil(zeroVoucherOnly.resetVoucherExpiresAt)
+                XCTAssertEqual(zeroVoucherOnly.states, expected)
+            } else { XCTAssertEqual(card.snapshot?.states, expected, "Card uses only current per-field states at \(label)") }
             let title = model.title(at: instant, quotaPresentation: projection)
             XCTAssertEqual(title.contains("不限额"), expected[.fiveHour] != nil, "menu assigns unlimited only to 5h at \(label)")
             XCTAssertEqual(title.contains("已超限"), expected[.sevenDay] != nil || expected[.monthly] != nil,
@@ -1114,6 +1147,136 @@ final class TokenHubQuotaStateTests: XCTestCase {
                        "diagnostics should expire the snapshot at the injected model-clock boundary")
         withExtendedLifetime(freshController) {}
         withExtendedLifetime(staleController) {}
+    }
+
+    func testVEXPCurrentVoucherProjectionExpiresOnceAcrossAppWidgetAndDiagnostics() async throws {
+        _ = NSApplication.shared
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var clock = now
+        let expiry = now.addingTimeInterval(60)
+        let originalTimeZone = NSTimeZone.default
+        NSTimeZone.default = TimeZone(secondsFromGMT: 8 * 60 * 60)!
+        defer { NSTimeZone.default = originalTimeZone }
+        let identity = TokenHubIdentity(pid: 95_001, bundleID: TokenHubTarget.bundleID,
+            executablePath: "/Applications/Synthetic expiry Hub.app/Contents/MacOS/Hub")
+        let source = TokenHubQuotaSnapshot(identity: identity,
+            fiveHour: TokenHubWindowQuota(kind: .fiveHour, usedAmount: 3, limitAmount: 10,
+                sourceSymbol: "$", usedPercent: 30, resetDisplay: "synthetic reset",
+                resetAt: now.addingTimeInterval(300)),
+            sevenDay: TokenHubWindowQuota(kind: .sevenDay, usedAmount: 4, limitAmount: 10,
+                sourceSymbol: "$", usedPercent: 40, resetDisplay: "synthetic reset",
+                resetAt: now.addingTimeInterval(600)),
+            monthly: TokenHubMonthlyUsage(usedAmount: 12, sourceSymbol: "$"),
+            resetVoucherCount: 3, resetVoucherExpiresAt: expiry, observedAt: now)
+        let direct = TokenHubDirectQuotaDependencies(discoverTarget: { identity },
+            identityIsCurrent: { $0 == identity }, fetch: { _, _ in source })
+        let permission = HubTestPermission(); permission.trusted = false
+        let model = AppModel(preview: true, directQuota: direct, tokenHubPermissionProvider: permission)
+        defer { model.shutdown() }
+        model.config.dataSource = "localCodex"
+        model.config.refreshSeconds = 60
+        model.tokenHubAutomaticReadingEnabled = false
+        model.tokenHubNow = { clock }
+        model.refreshTokenHubQuota()
+        await settle(model, status: .connected)
+
+        XCTAssertEqual(model.freshTokenHubQuota(at: now)?.resetVoucherCount, 3)
+        XCTAssertEqual(model.makeWidgetQuotaSnapshot(at: now).resetVoucherExpiresAt, expiry)
+        XCTAssertTrue(model.menuTooltip.contains("到期 01-15 16:01"),
+                      "menu reuses the quota reset local-time minute format")
+        let liveCard = TokenHubQuotaCard(presentation: model.quotaPresentation(at: now), status: "ready",
+                                         enabled: true, refreshSeconds: 60, directSource: true)
+        XCTAssertEqual(liveCard.snapshot?.resetVoucherCount, 3)
+        XCTAssertEqual(liveCard.snapshot?.resetVoucherExpiresAt, expiry,
+                       "card consumes the same precise date as the menu and Widget")
+
+        model.tick()
+        var publications = 0
+        let observer = model.objectWillChange.sink { publications += 1 }
+        clock = expiry
+        model.tick()
+        XCTAssertEqual(publications, 1, "expiry equality publishes the one current-state transition")
+        model.tick()
+        XCTAssertEqual(publications, 1, "an unchanged expired voucher state never republishes")
+        XCTAssertNil(model.freshTokenHubQuota(at: expiry)?.resetVoucherCount)
+        XCTAssertNil(model.makeWidgetQuotaSnapshot(at: expiry).resetVoucherCount)
+        XCTAssertNil(model.makeWidgetQuotaSnapshot(at: expiry).resetVoucherExpiresAt)
+        XCTAssertNotNil(model.makeWidgetQuotaSnapshot(at: expiry).fiveHour,
+                        "voucher expiry must not invalidate an independent quota window")
+        let expiredCard = TokenHubQuotaCard(presentation: model.quotaPresentation(at: expiry), status: "ready",
+                                            enabled: true, refreshSeconds: 60, directSource: true)
+        XCTAssertNil(expiredCard.snapshot?.resetVoucherCount)
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TokenStatMenu-vexp-diagnostics-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = directory.appendingPathComponent("diagnostics.json")
+        let controller = StatusBarController(model: model, diagnosticsURL: output)
+        controller.refreshTitle()
+        let diagnosticData = try await waitForDiagnosticData(at: output)
+        let report = try XCTUnwrap(try JSONSerialization.jsonObject(with: diagnosticData) as? [String: Any])
+        XCTAssertEqual(report["resetVoucherPresent"] as? Bool, false)
+        XCTAssertNil(report["resetVoucherCount"])
+        XCTAssertNil(report["resetVoucherExpiresAt"])
+        withExtendedLifetime(observer) {}
+        withExtendedLifetime(controller) {}
+    }
+
+    func testVEXPOnlyCurrentVoucherPreservesAppCardAndWidgetProjection() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expiry = now.addingTimeInterval(60)
+        let identity = TokenHubIdentity(pid: 95_002, bundleID: TokenHubTarget.bundleID,
+            executablePath: "/Applications/Synthetic voucher-only Hub.app/Contents/MacOS/Hub")
+        let source = TokenHubQuotaSnapshot(identity: identity,
+            fiveHour: TokenHubWindowQuota(kind: .fiveHour, usedAmount: 3, limitAmount: 10,
+                sourceSymbol: "$", usedPercent: 30, resetDisplay: "synthetic reset", resetAt: now),
+            sevenDay: TokenHubWindowQuota(kind: .sevenDay, usedAmount: 4, limitAmount: 10,
+                sourceSymbol: "$", usedPercent: 40, resetDisplay: "synthetic reset", resetAt: now),
+            monthly: TokenHubMonthlyUsage(usedAmount: 12, sourceSymbol: "$", resetAt: now),
+            resetVoucherCount: 3, resetVoucherExpiresAt: expiry, observedAt: now)
+        let direct = TokenHubDirectQuotaDependencies(discoverTarget: { identity },
+            identityIsCurrent: { $0 == identity }, fetch: { _, _ in source })
+        let permission = HubTestPermission(); permission.trusted = false
+        let model = AppModel(preview: true, directQuota: direct, tokenHubPermissionProvider: permission)
+        defer { model.shutdown() }
+        model.config.dataSource = "localCodex"
+        model.config.refreshSeconds = 60
+        model.tokenHubAutomaticReadingEnabled = false
+        model.tokenHubNow = { now }
+        model.refreshTokenHubQuota()
+        await settle(model, status: .connected)
+
+        let presentation = model.quotaPresentation(at: now)
+        XCTAssertTrue(presentation.snapshotFresh)
+        XCTAssertNil(presentation.fiveHourCurrent)
+        XCTAssertNil(presentation.sevenDayCurrent)
+        XCTAssertNil(presentation.monthlyCurrent)
+        XCTAssertEqual(presentation.currentResetVoucherCount, 3)
+        XCTAssertEqual(presentation.currentResetVoucherExpiresAt, expiry)
+
+        let fresh = try XCTUnwrap(model.freshTokenHubQuota(at: now),
+            "a current voucher alone keeps the unified App projection available")
+        XCTAssertNil(fresh.fiveHour)
+        XCTAssertNil(fresh.sevenDay)
+        XCTAssertNil(fresh.monthly)
+        XCTAssertEqual(fresh.resetVoucherCount, 3)
+        XCTAssertEqual(fresh.resetVoucherExpiresAt, expiry)
+
+        let card = TokenHubQuotaCard(presentation: presentation, status: "ready", enabled: true,
+                                     refreshSeconds: 60, directSource: true)
+        XCTAssertNil(card.snapshot?.fiveHour)
+        XCTAssertNil(card.snapshot?.sevenDay)
+        XCTAssertNil(card.snapshot?.monthly)
+        XCTAssertEqual(card.snapshot?.resetVoucherCount, 3)
+        XCTAssertEqual(card.snapshot?.resetVoucherExpiresAt, expiry)
+
+        let widget = model.makeWidgetQuotaSnapshot(at: now)
+        XCTAssertNil(widget.fiveHour)
+        XCTAssertNil(widget.sevenDay)
+        XCTAssertNil(widget.monthly)
+        XCTAssertEqual(widget.resetVoucherCount, 3)
+        XCTAssertEqual(widget.resetVoucherExpiresAt, expiry)
     }
 
     func testTooltipFormattingIsReusedForIdleTicksButTracksValuesAndTimeBoundaries() throws {

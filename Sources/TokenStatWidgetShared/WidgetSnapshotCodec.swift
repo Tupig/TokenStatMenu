@@ -22,6 +22,7 @@ public enum WidgetSnapshotCodec {
         "resetVoucherCount"
     ]
     private static let rootKeysV2 = rootKeysV1.union(["states"])
+    private static let rootKeysV3 = rootKeysV2.union(["resetVoucherExpiresAtMs"])
     private static let stateKeys: Set<String> = ["kind", "resetsAtMs"]
     private static let windowKeys: Set<String> = [
         "remainingPercent", "resetsAtMs", "usedAmount", "limitAmount", "sourceSymbol"
@@ -55,6 +56,7 @@ public enum WidgetSnapshotCodec {
         root["monthly"] = snapshot.monthly.map(encodeMonthly) ?? NSNull()
         root["local"] = snapshot.local.map(encodeLocal) ?? NSNull()
         root["resetVoucherCount"] = snapshot.resetVoucherCount.map { $0 } ?? NSNull()
+        root["resetVoucherExpiresAtMs"] = snapshot.resetVoucherExpiresAt.map(milliseconds) ?? NSNull()
         // 字段排序且不添加排版空白，使相同数据生成相同字节，便于跳过重复写入。
         let data = try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
         guard data.count <= maximumBytes else { throw CodecError.tooLarge }
@@ -97,6 +99,12 @@ public enum WidgetSnapshotCodec {
             guard (0...1_000_000).contains(vouchers) else {
                 throw CodecError.outOfRange("resetVoucherCount")
             }
+        }
+        if let expiry = snapshot.resetVoucherExpiresAt {
+            guard (snapshot.resetVoucherCount ?? 0) > 0 else {
+                throw CodecError.outOfRange("resetVoucherExpiresAtMs")
+            }
+            try validateTimestamp(expiry, "resetVoucherExpiresAtMs")
         }
         if let monthly = snapshot.monthly {
             guard monthly.usedAmount.isFinite, monthly.usedAmount >= 0 else {
@@ -220,12 +228,13 @@ public enum WidgetSnapshotCodec {
         guard let version = root["schemaVersion"] as? NSNumber,
               CFGetTypeID(version) != CFBooleanGetTypeID(),
               version.doubleValue == version.doubleValue.rounded(),
-              [1.0, Double(WidgetQuotaSnapshot.schemaVersion)].contains(version.doubleValue) else {
+              [1.0, 2.0, Double(WidgetQuotaSnapshot.schemaVersion)].contains(version.doubleValue) else {
             throw CodecError.wrongSchemaVersion
         }
-        let isV2 = version.doubleValue == Double(WidgetQuotaSnapshot.schemaVersion)
-        try requireClosed(root, keys: isV2 ? rootKeysV2 : rootKeysV1,
-                          optional: ["resetVoucherCount"])
+        let isV2 = version.doubleValue == 2
+        let isV3 = version.doubleValue == Double(WidgetQuotaSnapshot.schemaVersion)
+        try requireClosed(root, keys: isV3 ? rootKeysV3 : (isV2 ? rootKeysV2 : rootKeysV1),
+                          optional: isV3 ? [] : ["resetVoucherCount"])
         // `writtenAtMs` 是小组件的绝对时间基准，必须为整数毫秒，不做舍入。
         guard let written = root["writtenAtMs"] else {
             throw CodecError.missingKey("writtenAtMs")
@@ -238,23 +247,29 @@ public enum WidgetSnapshotCodec {
               let writtenAt = try date(root, "writtenAtMs", requireIntegerMilliseconds: true) else {
             throw CodecError.wrongType("writtenAtMs")
         }
-        let observedAt = try date(root, "observedAtMs", requireIntegerMilliseconds: isV2)
-        let validUntil = try date(root, "validUntilMs", requireIntegerMilliseconds: isV2)
+        let observedAt = try date(root, "observedAtMs", requireIntegerMilliseconds: isV2 || isV3)
+        let validUntil = try date(root, "validUntilMs", requireIntegerMilliseconds: isV2 || isV3)
         guard let hubSource = WidgetQuotaSnapshot.HubSource(rawValue: try string(root, "hubSource")),
               let hubState = WidgetQuotaSnapshot.HubState(rawValue: try string(root, "hubState")) else {
             throw CodecError.wrongType("hubSource/hubState")
         }
-        let fiveHour = try window(root, "fiveHour", requireIntegerMilliseconds: isV2)
-        let sevenDay = try window(root, "sevenDay", requireIntegerMilliseconds: isV2)
-        let monthly = try monthlyValue(root, "monthly", isV2: isV2)
+        let fiveHour = try window(root, "fiveHour", requireIntegerMilliseconds: isV2 || isV3)
+        let sevenDay = try window(root, "sevenDay", requireIntegerMilliseconds: isV2 || isV3)
+        let monthly = try monthlyValue(root, "monthly", isV2: isV2 || isV3)
         let local = try localValue(root, "local")
         let resetVoucherCount = try optionalInteger(root, "resetVoucherCount")
-        let states = isV2 ? try statesValue(root, "states") : [:]
+        let resetVoucherExpiresAt = isV3
+            ? try date(root, "resetVoucherExpiresAtMs", requireIntegerMilliseconds: true) : nil
+        let states = isV2 || isV3 ? try statesValue(root, "states") : [:]
         let snapshot = WidgetQuotaSnapshot(
             writtenAt: writtenAt, observedAt: observedAt, validUntil: validUntil,
             hubSource: hubSource, hubState: hubState,
             fiveHour: fiveHour, sevenDay: sevenDay, monthly: monthly, local: local,
-            resetVoucherCount: resetVoucherCount, states: states)
+            resetVoucherCount: resetVoucherCount, resetVoucherExpiresAt: resetVoucherExpiresAt,
+            states: states)
+        if resetVoucherExpiresAt != nil, (resetVoucherCount ?? 0) <= 0 {
+            throw CodecError.outOfRange("resetVoucherExpiresAtMs")
+        }
         try validateStates(snapshot)
         // 这里只拒绝不可能的时间区间。未来的 `writtenAt` 由 `hubIsCurrent`
         // 按时钟回拨处理，不丢弃与绝对时间无关的 `local` 用量。

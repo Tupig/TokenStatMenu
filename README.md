@@ -30,12 +30,12 @@
 | 位置 | 显示内容 |
 | --- | --- |
 | 菜单栏 | `38.10% \| 74.40% \| 🪙 3,488.22`：依次为 5 小时已用、7 天已用、月度积分用量 |
-| 概览面板 | 5 小时和 7 天的剩余比例、已用量、额度与重置时间；月度用量和重置券 |
-| 小尺寸小组件 | 5 小时、7 天进度条；条下左侧为最大额度，右侧为重置时间；月度用量和重置券 |
+| 概览面板 | 5 小时和 7 天的剩余比例、已用量、额度与重置时间；月度用量、重置券及其可证到期时间 |
+| 小尺寸小组件 | 5 小时、7 天进度条；条下左侧为最大额度，右侧为重置时间；月度用量、重置券及其到期时间 |
 
 百分比显示两位小数，后台积分以 `🪙` 为单位并固定两位小数，不进行货币或 Token 换算；旧界面兼容来源保留原有单位。明确的不限额度和超限分别显示“不限额”“已超限”，有真实超额数值时保留其用量与比例。缺失、过期或已经重置的数据显示“未知”或 `—`，不会用零或另一个窗口填补。上面的数字只是格式示例。
 
-菜单栏、概览和小组件会在 5 小时窗口没有当前有效数据或明确状态时隐藏该项；有效零、不限额和超限仍保留。概览显示 Seasun Token Hub 的当前窗口、月度用量和可用重置券。[统计口径](docs/wiki/统计口径.md)介绍按 TokenHub 来源选择接口的规则、各项数字与状态，以及当前账户实测的验证范围。
+菜单栏、概览和小组件会在 5 小时窗口没有当前有效数据或明确状态时隐藏该项；有效零、不限额和超限仍保留。概览显示 Seasun Token Hub 的当前窗口、月度用量和可用重置券。仅当当前页完整包含全部 `total` 项且每项都有严格 RFC 3339 到期时间时，才显示最早“到期”时间；日期未知不否定已知券数，零张不显示日期。到期边界后，旧券数和日期会一起变为未知，不能用本地推算的张数补回。[统计口径](docs/wiki/统计口径.md)介绍按 TokenHub 来源选择接口的规则、各项数字与状态，以及当前账户实测的验证范围。
 
 ## 安装、更新、卸载
 
@@ -127,12 +127,12 @@ A native macOS menu bar app for **Seasun Token Hub** quotas: five-hour usage, se
 | Surface | Contents |
 | --- | --- |
 | Menu bar | `38.10% \| 74.40% \| 🪙 3,488.22`: five-hour used, seven-day used, monthly credit usage |
-| Panel | Remaining percentages, usage, limits and reset times; monthly usage and reset vouchers |
-| Small widget | Five-hour and seven-day bars, limits on the left and reset times on the right; monthly usage and vouchers |
+| Panel | Remaining percentages, usage, limits and reset times; monthly usage, reset vouchers and their evidenced expiry |
+| Small widget | Five-hour and seven-day bars, limits on the left and reset times on the right; monthly usage, vouchers and expiry |
 
 Percentages use two decimal places. Direct Hub credit amounts use `🪙` and exactly two decimals, without currency or Token conversion; legacy UI compatibility data retains its original unit. Explicit unlimited and exceeded states are displayed separately, retaining genuine usage and percentages when over-limit values are available. Missing, expired or reset data stays unknown; another window or a zero never fills the gap. The numbers above are examples.
 
-The menu bar, panel and widget hide the five-hour item when it has no current valid value or explicit state; valid zero, unlimited and exceeded states remain visible. The panel shows current Seasun Token Hub windows, monthly usage and available reset vouchers. See [Metric definitions](docs/wiki/统计口径.md#metric-definitions-english) for source-specific API selection, values, states and the limits of current-account validation.
+The menu bar, panel and widget hide the five-hour item when it has no current valid value or explicit state; valid zero, unlimited and exceeded states remain visible. The panel shows current Seasun Token Hub windows, monthly usage and available reset vouchers. It shows the earliest “expires” time only when the current page completely contains every `total` item and every item has a strict RFC 3339 expiry. An unknown date does not invalidate a known count, and zero has no date. At the expiry boundary, the old count and date become unknown together; the app never locally infers a replacement count. See [Metric definitions](docs/wiki/统计口径.md#metric-definitions-english) for source-specific API selection, values, states and the limits of current-account validation.
 
 ## Install, Update, Uninstall
 

@@ -122,7 +122,7 @@ public struct WidgetQuotaSnapshot: Equatable, Sendable {
     }
 
     /// 固定的协议版本；解码器拒绝不支持的版本。
-    public static let schemaVersion = 2
+    public static let schemaVersion = 3
 
     public let writtenAt: Date
     public let observedAt: Date?
@@ -135,6 +135,8 @@ public struct WidgetQuotaSnapshot: Equatable, Sendable {
     public let local: Local?
     /// 可用重置券数量；来源未提供时为 nil。
     public let resetVoucherCount: Int?
+    /// 已解析的最近券到期时间；仅正数券可携带，旧协议读取时为 nil。
+    public let resetVoucherExpiresAt: Date?
     /// 每个额度字段的显式异常状态；v1 快照升级时为空。
     public let states: [WidgetQuotaField: WidgetQuotaValueState]
 
@@ -142,6 +144,7 @@ public struct WidgetQuotaSnapshot: Equatable, Sendable {
                 hubSource: HubSource, hubState: HubState,
                 fiveHour: Window?, sevenDay: Window?, monthly: Monthly?, local: Local?,
                 resetVoucherCount: Int? = nil,
+                resetVoucherExpiresAt: Date? = nil,
                 states: [WidgetQuotaField: WidgetQuotaValueState] = [:]) {
         self.writtenAt = writtenAt
         self.observedAt = observedAt
@@ -153,6 +156,7 @@ public struct WidgetQuotaSnapshot: Equatable, Sendable {
         self.monthly = monthly
         self.local = local
         self.resetVoucherCount = resetVoucherCount
+        self.resetVoucherExpiresAt = resetVoucherExpiresAt
         self.states = states
     }
 
@@ -226,14 +230,25 @@ public struct WidgetQuotaSnapshot: Equatable, Sendable {
 
     /// 券数与额度使用同一有效期，零是有效值，失效不能退回旧数量。
     public func currentResetVoucherCount(at now: Date) -> Int? {
-        hubIsCurrent(at: now) ? resetVoucherCount : nil
+        guard hubIsCurrent(at: now), let count = resetVoucherCount else { return nil }
+        if let expiry = resetVoucherExpiresAt {
+            guard count > 0, expiry > now else { return nil }
+        }
+        return count
+    }
+
+    /// 只有当前券数仍有效时才返回其到期时间，避免过期边界后单独显示旧日期。
+    public func currentResetVoucherExpiresAt(at now: Date) -> Date? {
+        guard currentResetVoucherCount(at: now) != nil else { return nil }
+        return resetVoucherExpiresAt
     }
 
     /// 提前安排窗口重置及快照到期的条目，不依赖 App 持续运行。
     public func timelineDates(after now: Date) -> [Date] {
         let expiry = validUntil.map { $0.addingTimeInterval(0.001) }
         let stateResets = states.values.map(\.resetAt)
-        let dates = [fiveHour?.resetsAt, sevenDay?.resetsAt, monthly?.resetsAt, expiry] + stateResets
+        let dates = [fiveHour?.resetsAt, sevenDay?.resetsAt, monthly?.resetsAt, expiry,
+                     resetVoucherExpiresAt] + stateResets
         return Array(Set(dates.compactMap { $0 }.filter { $0 > now })).sorted()
     }
 }

@@ -1847,6 +1847,7 @@ def workflow_contract(document: dict, raw: str) -> None:
         "WidgetCoinRoundingTests/testActualWidgetUsesPositiveHalfExpandForCoinAmounts",
         "WidgetEntryViewTests/testActualWidgetRendersCurrentUnknownExpiredResetAndUnavailableStates",
         "WidgetEntryViewTests/testActualWidgetRendersSchemaV2UnlimitedAndExceededStates",
+        "WidgetEntryViewTests/testVEXP3TimelineAndRenderedExpiryUseTheCurrentVoucherProjection",
     ]
     full_step = next(
         step
@@ -1973,6 +1974,8 @@ class WorkflowChecks(unittest.TestCase):
             "class-skip-unknown-render",
             "remove-schema-render",
             "class-skip-schema-render",
+            "remove-vexp-render",
+            "class-skip-vexp-render",
             "dev-dd",
         ]:
             value = copy.deepcopy(baseline)
@@ -2040,6 +2043,15 @@ class WorkflowChecks(unittest.TestCase):
             elif mutation == "class-skip-schema-render":
                 full["run"] = full["run"].replace(
                     "WidgetEntryViewTests/testActualWidgetRendersSchemaV2UnlimitedAndExceededStates",
+                    "WidgetEntryViewTests", 1
+                )
+            elif mutation == "remove-vexp-render":
+                full["run"] = full["run"].replace(
+                    " --skip WidgetEntryViewTests/testVEXP3TimelineAndRenderedExpiryUseTheCurrentVoucherProjection", "", 1
+                )
+            elif mutation == "class-skip-vexp-render":
+                full["run"] = full["run"].replace(
+                    "WidgetEntryViewTests/testVEXP3TimelineAndRenderedExpiryUseTheCurrentVoucherProjection",
                     "WidgetEntryViewTests", 1
                 )
             elif mutation == "dev-dd":

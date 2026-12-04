@@ -108,6 +108,8 @@ struct DirectQuotaTransportSnapshot: Sendable {
     let monthly: TokenHubMonthlyUsage?
     /// 重置券数量；接口失败时为 nil，不能当作 0。
     let resetVoucherCount: Int?
+    /// 已严格解析的最近到期时间；不携带券条目或原始响应。
+    let resetVoucherExpiresAt: Date?
     let states: [TokenHubQuotaField: TokenHubQuotaValueState]
     let observedAt: Date
 
@@ -118,12 +120,14 @@ struct DirectQuotaTransportSnapshot: Sendable {
         return TokenHubQuotaSnapshot(identity: sanitizedIdentity, fiveHour: fiveHour,
                                      sevenDay: sevenDay, monthly: monthly,
                                      resetVoucherCount: resetVoucherCount,
+                                     resetVoucherExpiresAt: resetVoucherExpiresAt,
                                      observedAt: observedAt, states: states)
     }
 
     init(snapshot: TokenHubQuotaSnapshot) {
         fiveHour = snapshot.fiveHour; sevenDay = snapshot.sevenDay
         monthly = snapshot.monthly; resetVoucherCount = snapshot.resetVoucherCount
+        resetVoucherExpiresAt = snapshot.resetVoucherExpiresAt
         states = snapshot.states
         observedAt = snapshot.observedAt
     }
@@ -293,6 +297,7 @@ struct PresentationTimeState: Equatable {
     let sevenDay: Window?
     let hubStates: [TokenHubQuotaField: Window]
     let monthlyQuota: Window?
+    let resetVoucher: Window?
 }
 
 /// 按同一时刻计算 Token Hub 的显示状态，使菜单、诊断和卡片一致，避免重复格式化日期和 Decimal。
@@ -312,6 +317,9 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
     let fiveHourCurrent: TokenHubWindowQuota?
     let sevenDayCurrent: TokenHubWindowQuota?
     let monthlyCurrent: TokenHubMonthlyUsage?
+    /// 与其他额度共用 snapshot freshness，且在自身已知到期边界后同时失效。
+    let currentResetVoucherCount: Int?
+    let currentResetVoucherExpiresAt: Date?
     /// 当前 freshness/reset 有效的异常状态；保留字段映射以供各展示端一致投影。
     let states: [TokenHubQuotaField: TokenHubQuotaValueState]
     let fiveHour: WindowProjection?
@@ -323,6 +331,7 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         guard let snapshot else {
             return TokenHubQuotaPresentation(snapshot: nil, futureObservation: false, snapshotFresh: false,
                 fiveHourCurrent: nil, sevenDayCurrent: nil, monthlyCurrent: nil,
+                currentResetVoucherCount: nil, currentResetVoucherExpiresAt: nil,
                 states: [:], fiveHour: nil, sevenDay: nil, menuAlertLevel: .none)
         }
         let future = snapshot.observedAt > now
@@ -387,6 +396,25 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         } else {
             monthly = nil
         }
+        let currentVoucherCount: Int?
+        let currentVoucherExpiry: Date?
+        if fresh, let count = snapshot.resetVoucherCount {
+            if let expiry = snapshot.resetVoucherExpiresAt {
+                if count > 0, expiry > now {
+                    currentVoucherCount = count
+                    currentVoucherExpiry = expiry
+                } else {
+                    currentVoucherCount = nil
+                    currentVoucherExpiry = nil
+                }
+            } else {
+                currentVoucherCount = count
+                currentVoucherExpiry = nil
+            }
+        } else {
+            currentVoucherCount = nil
+            currentVoucherExpiry = nil
+        }
         let highest = [fiveCurrent?.usedPercent, sevenCurrent?.usedPercent].compactMap { $0 }.max()
         let alert: AlertLevel
         if let highest, highest >= Decimal(95) { alert = .critical }
@@ -394,6 +422,7 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         else { alert = .none }
         return TokenHubQuotaPresentation(snapshot: snapshot, futureObservation: future, snapshotFresh: fresh,
             fiveHourCurrent: fiveCurrent, sevenDayCurrent: sevenCurrent, monthlyCurrent: monthly,
+            currentResetVoucherCount: currentVoucherCount, currentResetVoucherExpiresAt: currentVoucherExpiry,
             states: currentStates, fiveHour: fiveProjection, sevenDay: sevenProjection, menuAlertLevel: alert)
     }
 }
@@ -690,7 +719,8 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
             fiveHour: window(presentation.fiveHourCurrent),
             sevenDay: window(presentation.sevenDayCurrent),
             monthly: monthly, local: local,
-            resetVoucherCount: presentation.snapshotFresh ? presentation.snapshot?.resetVoucherCount : nil,
+            resetVoucherCount: presentation.currentResetVoucherCount,
+            resetVoucherExpiresAt: presentation.currentResetVoucherExpiresAt,
             states: states)
     }
 
@@ -782,11 +812,15 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
                 resetPassed: monthly.resetAt.map { $0 <= now } ?? false,
                 resetAt: monthly.resetAt)
         }
+        let voucherTime = quotaPresentation.currentResetVoucherExpiresAt.map { expiry in
+            PresentationTimeState.Window(futureObservation: quotaPresentation.futureObservation,
+                fresh: quotaPresentation.snapshotFresh, resetPassed: expiry <= now, resetAt: expiry)
+        }
         return PresentationTimeState(localLive: freshLocalLiveTurn(at: now) != nil,
             tokenHubFresh: quotaPresentation.snapshotFresh, monthlyFresh: freshQuota(at: now) != nil,
             fiveHour: tokenHubQuotaIsDirect ? fiveHourState : window(fiveHourQuota),
             sevenDay: tokenHubQuotaIsDirect ? sevenDayState : window(sevenDayQuota),
-            hubStates: hubStates, monthlyQuota: monthlyQuotaTime)
+            hubStates: hubStates, monthlyQuota: monthlyQuotaTime, resetVoucher: voucherTime)
     }
     var quotaPresentation: TokenHubQuotaPresentation { quotaPresentation(at: tokenHubNow()) }
     func quotaPresentation(at now: Date) -> TokenHubQuotaPresentation {
@@ -802,8 +836,9 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         return TokenHubQuotaPresentation(snapshot: projected.snapshot,
             futureObservation: projected.futureObservation, snapshotFresh: false,
             fiveHourCurrent: nil, sevenDayCurrent: nil, monthlyCurrent: nil,
-            states: [:],
-            fiveHour: historical(projected.fiveHour), sevenDay: historical(projected.sevenDay),
+            currentResetVoucherCount: nil, currentResetVoucherExpiresAt: nil,
+            states: [:], fiveHour: historical(projected.fiveHour),
+            sevenDay: historical(projected.sevenDay),
             menuAlertLevel: .none)
     }
     var quotaSource: QuotaSource { isPreview && config.dataSource != "localCodex" ? .enterprise : .localCodex }
@@ -1047,8 +1082,14 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
             ? "积分按 Token Hub 当前显示约定呈现；不作货币换算"
             : "界面快照保留来源符号；币种来源待确认"
         let vouchers: String
-        if presentation.snapshotFresh, let count = presentation.snapshot?.resetVoucherCount {
-            vouchers = "重置券 \(count) 张"
+        if let count = presentation.currentResetVoucherCount {
+            if count > 0 {
+                let expiry = presentation.currentResetVoucherExpiresAt.map { "到期 \(voucherTimeText($0))" }
+                    ?? "到期时间未知"
+                vouchers = "重置券 \(count) 张 · \(expiry)"
+            } else {
+                vouchers = "重置券 0 张"
+            }
         } else {
             vouchers = "重置券未知"
         }
@@ -1064,6 +1105,13 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
         case nil:
             return quota.map { "界面显示剩余 \(percentText($0.remainingPercent))（\(label)）" } ?? "\(label)未知"
         }
+    }
+    private func voucherTimeText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter.string(from: date)
     }
     private func percentText(_ value: Decimal) -> String {
         TwoDecimalPercentFormatter.string(value)
@@ -1630,10 +1678,13 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
             refreshSeconds: config.refreshSeconds)
         guard presentation.snapshotFresh,
               presentation.fiveHourCurrent != nil || presentation.sevenDayCurrent != nil
-                || presentation.monthlyCurrent != nil || !presentation.states.isEmpty else { return nil }
+                || presentation.monthlyCurrent != nil || !presentation.states.isEmpty
+                || presentation.currentResetVoucherCount != nil else { return nil }
         return TokenHubQuotaSnapshot(identity: snapshot.identity, fiveHour: presentation.fiveHourCurrent,
             sevenDay: presentation.sevenDayCurrent, monthly: presentation.monthlyCurrent,
-            resetVoucherCount: snapshot.resetVoucherCount, observedAt: snapshot.observedAt,
+            resetVoucherCount: presentation.currentResetVoucherCount,
+            resetVoucherExpiresAt: presentation.currentResetVoucherExpiresAt,
+            observedAt: snapshot.observedAt,
             states: presentation.states)
     }
 

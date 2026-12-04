@@ -14,6 +14,49 @@ final class WidgetSnapshotCodecTests: XCTestCase {
 
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testVEXP3ResetVoucherExpiryRoundTripAndBoundary() throws {
+        let expiry = now.addingTimeInterval(60)
+        let snapshot = WidgetQuotaSnapshot(writtenAt: now, observedAt: now,
+            validUntil: now.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: nil, sevenDay: .init(remainingPercent: 50, resetsAt: now.addingTimeInterval(90)), monthly: nil, local: nil,
+            resetVoucherCount: 3, resetVoucherExpiresAt: expiry)
+        let encoded = try WidgetSnapshotCodec.encode(snapshot)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(root["schemaVersion"] as? Int, 3)
+        XCTAssertEqual((root["resetVoucherExpiresAtMs"] as? NSNumber)?.int64Value, 1_800_000_060_000)
+        let decoded = try WidgetSnapshotCodec.decode(encoded, now: now)
+        XCTAssertEqual(decoded.resetVoucherCount, 3)
+        XCTAssertEqual(decoded.resetVoucherExpiresAt, expiry)
+        XCTAssertEqual(decoded.currentResetVoucherCount(at: expiry.addingTimeInterval(-0.001)), 3)
+        XCTAssertEqual(decoded.currentResetVoucherExpiresAt(at: expiry.addingTimeInterval(-0.001)), expiry)
+        XCTAssertNil(decoded.currentResetVoucherCount(at: expiry), "expiry equality cannot retain an old count")
+        XCTAssertNil(decoded.currentResetVoucherExpiresAt(at: expiry))
+        XCTAssertNotNil(decoded.currentWindow(decoded.sevenDay, at: expiry),
+                        "voucher expiry must not invalidate a still-current quota sibling")
+        XCTAssertTrue(decoded.timelineDates(after: now).contains(expiry),
+                      "WidgetKit receives the exact voucher boundary, not a delayed TTL surrogate")
+
+        let zeroWithExpiry = WidgetQuotaSnapshot(writtenAt: now, observedAt: now,
+            validUntil: now.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: nil, sevenDay: nil, monthly: nil, local: nil,
+            resetVoucherCount: 0, resetVoucherExpiresAt: expiry)
+        XCTAssertThrowsError(try WidgetSnapshotCodec.encode(zeroWithExpiry),
+                             "zero vouchers cannot carry a fabricated expiry")
+        let countOnly = WidgetQuotaSnapshot(writtenAt: now, observedAt: now,
+            validUntil: now.addingTimeInterval(120), hubSource: .direct, hubState: .ready,
+            fiveHour: nil, sevenDay: nil, monthly: nil, local: nil,
+            resetVoucherCount: 0, resetVoucherExpiresAt: nil)
+        XCTAssertEqual(countOnly.currentResetVoucherCount(at: now), 0,
+                       "independently valid zero survives when expiry is unknown")
+        let countOnlyEncoded = try WidgetSnapshotCodec.encode(countOnly)
+        let countOnlyRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: countOnlyEncoded) as? [String: Any])
+        XCTAssertTrue(countOnlyRoot["resetVoucherExpiresAtMs"] is NSNull,
+                      "v3 requires the nullable expiry key even when the count is zero")
+        let countOnlyDecoded = try WidgetSnapshotCodec.decode(countOnlyEncoded, now: now)
+        XCTAssertEqual(countOnlyDecoded.resetVoucherCount, 0)
+        XCTAssertNil(countOnlyDecoded.resetVoucherExpiresAt)
+    }
+
     func testEncodeRejectsNonFiniteAndOversizedFieldsBeforeWriting() {
         let badWindows: [Double] = [.nan, .infinity, -.infinity, -0.1, 100.1]
         for value in badWindows {
