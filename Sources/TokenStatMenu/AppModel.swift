@@ -1109,7 +1109,7 @@ struct TokenHubQuotaPresentation: Equatable, Sendable {
     private func voucherTimeText(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
+        formatter.timeZone = NSTimeZone.default
         formatter.dateFormat = "MM-dd HH:mm"
         return formatter.string(from: date)
     }
